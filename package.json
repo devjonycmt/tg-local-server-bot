@@ -3,11 +3,15 @@
   "version": "1.0.0",
   "description": "Telegram bot for NEXA TG SELL with Supabase",
   "main": "bot.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
     "start": "node bot.js"
   },
   "dependencies": {
-    "@supabase/supabase-js": "^2.45.0",
+    "@supabase/supabase-js": "^2.120.0",
+    "dotenv": "^16.4.7",
     "node-telegram-bot-api": "^0.66.0"
   }
 }

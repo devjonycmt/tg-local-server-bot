@@ -1,16 +1,22 @@
+require("dotenv").config();
+
 const TelegramBot = require("node-telegram-bot-api");
 const { createClient } = require("@supabase/supabase-js");
 
-// Telegram Config (Railway Variables থেকে নিবে, না পেলে ফলব্যাক ব্যবহার করবে)
-const token =
-  process.env.BOT_TOKEN || "9019875068:AAHjwxQYKjOS45H38BOU1uEFM5U2KGLVtQo";
-const ADMIN_ID = Number(process.env.ADMIN_ID || 7914950740);
+// Telegram Config (.env অথবা Hosting Environment Variables থেকে নেওয়া হবে)
+const token = process.env.BOT_TOKEN;
+const ADMIN_ID = Number(process.env.ADMIN_ID);
 
 // Supabase Config
-const SUPABASE_URL =
-  process.env.SUPABASE_URL || "https://ztsnsysxknxjxjmrtdxa.supabase.co";
-const SUPABASE_KEY =
-  process.env.SUPABASE_KEY || "sb_publishable_NokoWs862pwVLDNBqpMTQQ_w2VJxh34";
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SUPABASE_KEY = process.env.SUPABASE_KEY;
+
+if (!token || !ADMIN_ID || !SUPABASE_URL || !SUPABASE_KEY) {
+  console.error(
+    "Missing required environment variables: BOT_TOKEN, ADMIN_ID, SUPABASE_URL, SUPABASE_KEY",
+  );
+  process.exit(1);
+}
 
 const DEFAULT_HOLD_HOURS = 26;
 let inMemoryHoldHours = DEFAULT_HOLD_HOURS;
@@ -128,11 +134,12 @@ async function sendInstant(chatId, text, options = {}) {
   });
 }
 
+// Submit Report বাটন বাদ দিয়ে কীবোর্ড লেআউট
 const mainKeyboard = {
   reply_markup: {
     keyboard: [
-      [{ text: "📝 Submit Report" }, { text: "📊 Report Check" }],
-      [{ text: "👤 Profile" }, { text: "💸 Withdraw" }],
+      [{ text: "📊 Report Check" }, { text: "👤 Profile" }],
+      [{ text: "💸 Withdraw" }],
     ],
     resize_keyboard: true,
   },
@@ -141,9 +148,8 @@ const mainKeyboard = {
 const adminKeyboard = {
   reply_markup: {
     keyboard: [
-      [{ text: "📝 Submit Report" }, { text: "📊 Report Check" }],
-      [{ text: "👤 Profile" }, { text: "💸 Withdraw" }],
-      [{ text: "📊 Admin Dashboard" }],
+      [{ text: "📊 Report Check" }, { text: "👤 Profile" }],
+      [{ text: "💸 Withdraw" }, { text: "📊 Admin Dashboard" }],
     ],
     resize_keyboard: true,
   },
@@ -317,8 +323,9 @@ function getTelegramFullName(from) {
 }
 
 function isValidNumberInput(input) {
-  const cleaned = input.trim();
-  return /^[0-9+\-\s()]+$/.test(cleaned) && /\d/.test(cleaned);
+  const cleaned = String(input || "").trim();
+  const digits = cleaned.replace(/\D/g, "");
+  return /^[0-9+\-\s()]+$/.test(cleaned) && digits.length >= 5;
 }
 
 function normalizePhoneDigits(numStr) {
@@ -653,6 +660,57 @@ async function createUserReport(chatId, fullName, reportNumber) {
     return null;
   }
   return data;
+}
+
+// সরাসরি নম্বর জমা দেওয়ার হেল্পার
+async function handleDirectReportSubmission(
+  chatId,
+  cleanNumber,
+  reporterName,
+  currentState,
+  kb,
+) {
+  const savedReport = await createUserReport(chatId, reporterName, cleanNumber);
+  const reportId = savedReport?.id || 0;
+
+  await Promise.all([
+    upsertUserState(chatId, {
+      step: "VERIFIED",
+      active_report_id: reportId,
+      active_report_number: cleanNumber,
+    }),
+    sendInstant(
+      chatId,
+      `✅ *${toStylishTitle("Number Submitted")}*\n━━━━━━━━━━━━━━━━━━━━\n📱 *Number:* \`${cleanNumber}\`\n_আপনার নম্বরটি রিপোর্ট হিসেবে জমা হয়েছে। অনুগ্রহ করে অপেক্ষা করুন।_`,
+      kb,
+    ),
+  ]);
+
+  await bot.sendMessage(
+    ADMIN_ID,
+    `📥 *${toStylishTitle("New Number Received")}*\n` +
+      `━━━━━━━━━━━━━━━━━━━━\n` +
+      `👤 *Name:* *${reporterName}*\n` +
+      `🆔 *TG ID:* \`${chatId}\`` +
+      `${highlightNumberBlock(cleanNumber)}`,
+    {
+      parse_mode: "Markdown",
+      reply_markup: {
+        inline_keyboard: [
+          [
+            {
+              text: "🔢 Send Digit",
+              callback_data: `senddigit_${reportId}_${chatId}`,
+            },
+            {
+              text: "❌ Reject",
+              callback_data: `rejectnum_${reportId}_${chatId}`,
+            },
+          ],
+        ],
+      },
+    },
+  );
 }
 
 async function getReportById(reportId) {
@@ -1844,6 +1902,7 @@ bot.onText(/\/start/, async (msg) => {
         `⏳ *Pending Count:* *${pending26h.count}*\n` +
         `💰 *Balance:* *${formatAmount(balance)}*\n` +
         `━━━━━━━━━━━━━━━━━━━━\n` +
+        `_রিপোর্ট জমা দিতে সরাসরি Number লিখে পাঠান।_\n` +
         `🤝 _Thank you for working with NEXA TG SELL!_`,
       kb,
     );
@@ -2159,7 +2218,7 @@ bot.on("callback_query", async (query) => {
 
     bot.sendMessage(
       targetUserId,
-      `🎉 *${toStylishTitle("Verified Successfully")}*\n━━━━━━━━━━━━━━━━━━━━\nঅভিনন্দন *${verifiedName}*! আপনার অ্যাকাউন্টটি সফলভাবে ভেরিফাইড হয়েছে। এখন আপনি নিয়মিত রিপোর্ট জমা দিতে পারবেন।`,
+      `🎉 *${toStylishTitle("Verified Successfully")}*\n━━━━━━━━━━━━━━━━━━━━\nঅভিনন্দন *${verifiedName}*! আপনার অ্যাকাউন্টটি সফলভাবে ভেরিফাইড হয়েছে। এখন আপনি সরাসরি *Number* লিখে রিপোর্ট জমা দিতে পারবেন।`,
       { parse_mode: "Markdown", ...getKeyboardForChat(targetUserId) },
     );
 
@@ -2972,79 +3031,8 @@ bot.on("message", async (msg) => {
     );
   }
 
-  if (text === "📝 Submit Report") {
-    if (!currentState || currentState.step === "PENDING_VERIFY") {
-      return sendInstant(
-        chatId,
-        "⚠️ রিপোর্ট জমা দেওয়ার জন্য আপনার অ্যাকাউন্ট ভেরিফাইড হতে হবে।",
-      );
-    }
-
-    await upsertUserState(chatId, { step: "AWAITING_REPORT_NUMBER" });
-    return sendInstant(
-      chatId,
-      `🔢 *${toStylishTitle("Submit Report")}*\n━━━━━━━━━━━━━━━━━━━━\nঅনুগ্রহ করে আপনার রিপোর্টের *Number* প্রদান করুন:`,
-      kb,
-    );
-  }
-
-  if (currentState && currentState.step === "AWAITING_REPORT_NUMBER") {
-    if (!isValidNumberInput(text)) {
-      return sendInstant(
-        chatId,
-        "❌ অনুগ্রহ করে শুধুমাত্র *Number* প্রদান করুন। সাধারণ টেক্সট গ্রহণযোগ্য নয়।",
-        kb,
-      );
-    }
-
-    const cleanNumber = text.trim();
-    const reporterName = currentState.full_name || tgName;
-    const savedReport = await createUserReport(
-      chatId,
-      reporterName,
-      cleanNumber,
-    );
-    const reportId = savedReport?.id || 0;
-
-    await Promise.all([
-      upsertUserState(chatId, {
-        step: "VERIFIED",
-        active_report_id: reportId,
-        active_report_number: cleanNumber,
-      }),
-      sendInstant(
-        chatId,
-        `✅ *${toStylishTitle("Number Submitted")}*\n━━━━━━━━━━━━━━━━━━━━\n📱 *Number:* \`${cleanNumber}\`\n_আপনার নম্বরটি জমা হয়েছে। অনুগ্রহ করে অপেক্ষা করুন।_`,
-        kb,
-      ),
-    ]);
-
-    bot.sendMessage(
-      ADMIN_ID,
-      `📥 *${toStylishTitle("New Number Received")}*\n` +
-        `━━━━━━━━━━━━━━━━━━━━\n` +
-        `👤 *Name:* *${reporterName}*\n` +
-        `🆔 *TG ID:* \`${chatId}\`` +
-        `${highlightNumberBlock(cleanNumber)}`,
-      {
-        parse_mode: "Markdown",
-        reply_markup: {
-          inline_keyboard: [
-            [
-              {
-                text: "🔢 Send Digit",
-                callback_data: `senddigit_${reportId}_${chatId}`,
-              },
-              {
-                text: "❌ Reject",
-                callback_data: `rejectnum_${reportId}_${chatId}`,
-              },
-            ],
-          ],
-        },
-      },
-    );
-  } else if (currentState && currentState.step === "AWAITING_SECRET_DIGIT") {
+  // ইউজার ডিজিট/OTP পাঠালে
+  if (currentState && currentState.step === "AWAITING_SECRET_DIGIT") {
     let targetNumber = currentState.active_report_number || "N/A";
     const reportId = currentState.active_report_id;
     const reporterName = currentState.full_name || tgName;
@@ -3101,6 +3089,37 @@ bot.on("message", async (msg) => {
           ],
         },
       },
+    );
+    return;
+  }
+
+  // ভেরিফাইড ইউজার সরাসরি মেসেজে নম্বর পাঠালে সেটি রিপোর্ট হিসেবে গ্রহণ করবে
+  if (currentState && currentState.step === "VERIFIED") {
+    const reporterName = currentState.full_name || tgName;
+
+    if (isValidNumberInput(text)) {
+      await handleDirectReportSubmission(
+        chatId,
+        text.trim(),
+        reporterName,
+        currentState,
+        kb,
+      );
+    } else {
+      await sendInstant(
+        chatId,
+        `🔢 *${toStylishTitle("Direct Report Info")}*\n━━━━━━━━━━━━━━━━━━━━\nনতুন রিপোর্ট জমা দিতে সরাসরি আপনার *Number* লিখে পাঠান।`,
+        kb,
+      );
+    }
+    return;
+  }
+
+  // ভেরিফাইড না হয়ে থাকলে
+  if (!currentState || currentState.step === "PENDING_VERIFY") {
+    await sendInstant(
+      chatId,
+      "⚠️ রিপোর্ট জমা দেওয়ার জন্য আপনার অ্যাকাউন্ট ভেরিফাইড থাকা আবশ্যক।",
     );
   }
 });
