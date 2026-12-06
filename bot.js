@@ -341,7 +341,7 @@ function formatAmount(num) {
   return `$${formatNumberValue(num)}`;
 }
 
-// শুধু Flag ও Country Name আলাদা করে নেয় (যেমন: "🇨🇳 China" বা "🇧🇩 Bangladesh")
+// শুধু Flag ও Country Name আলাদা করে নেয় (যেমন: "🇨🇳 China")
 function parseFlagAndCountry(rawInput) {
   const trimmed = String(rawInput || "").trim();
   if (!trimmed) {
@@ -371,42 +371,59 @@ function parseFlagAndCountry(rawInput) {
   };
 }
 
-// Space দিয়ে Price ও Capacity নেয় (যেমন: "0.23 1200")
-function parsePriceAndCapacity(rawInput) {
+// Space দিয়ে Rate, New Rate, Spam Rate ও Capacity নেয়
+// উদাহরণ: "0.23 0.25 0.15 1200"
+function parseRateNewSpamCapacity(rawInput) {
   const parts = String(rawInput || "")
     .trim()
     .split(/\s+/)
     .filter(Boolean);
 
-  if (parts.length < 2) {
+  if (parts.length < 4) {
     return {
       ok: false,
-      error: "❌ Space দিয়ে Price এবং Capacity লিখুন। যেমন: `0.23 1200`",
+      error:
+        "❌ Space দিয়ে *Rate*, *New Rate*, *Spam Rate* এবং *Capacity* লিখুন।\n\nউদাহরণ:\n`0.23 0.25 0.15 1200`",
     };
   }
 
-  const price = Number(parts[0]);
-  const capacity = Number(parts[1]);
+  const rate = Number(parts[0]);
+  const newRate = Number(parts[1]);
+  const spamRate = Number(parts[2]);
+  const capacity = Number(parts[3]);
 
-  if (isNaN(price) || price < 0 || isNaN(capacity) || capacity < 0) {
+  if (
+    isNaN(rate) ||
+    rate < 0 ||
+    isNaN(newRate) ||
+    newRate < 0 ||
+    isNaN(spamRate) ||
+    spamRate < 0 ||
+    isNaN(capacity) ||
+    capacity < 0
+  ) {
     return {
       ok: false,
-      error: "❌ সঠিক সংখ্যা লিখুন। যেমন: `0.23 1200`",
+      error: "❌ সবগুলো সঠিক সংখ্যা হতে হবে। যেমন:\n`0.23 0.25 0.15 1200`",
     };
   }
 
   return {
     ok: true,
-    price,
+    rate,
+    new_rate: newRate,
+    spam_rate: spamRate,
     total_capacity: Math.round(capacity),
   };
 }
 
 function formatCountryLine(c) {
   const flag = c.flag || "🌍";
-  const price = formatAmount(c.price);
+  const r = formatAmount(c.rate);
+  const nr = formatAmount(c.new_rate);
+  const sr = formatAmount(c.spam_rate);
   const cap = Number(c.total_capacity) || 0;
-  return `${flag} *${c.country_name}* — *${price}* | Capacity: *${cap}*`;
+  return `${flag} *${c.country_name}*\n   • Rate: *${r}* | New Rate: *${nr}* | Spam Rate: *${sr}* | Capacity: *${cap}*`;
 }
 
 async function getAllCountries(onlyActive = false) {
@@ -427,7 +444,7 @@ async function getAllCountries(onlyActive = false) {
   return data || [];
 }
 
-// /capacity চাপলে লিস্ট দেখাবে
+// /capacity চাপলে সব দেশের Rate, New Rate, Spam Rate ও Capacity দেখাবে
 async function sendCountryCapacityOverview(chatId) {
   const countries = await getAllCountries(true);
 
@@ -441,7 +458,7 @@ async function sendCountryCapacityOverview(chatId) {
 
   let textOut = `🌍 *${toStylishTitle("Capacity")}*\n━━━━━━━━━━━━━━━━━━━━\n\n`;
   countries.forEach((c, idx) => {
-    textOut += `${idx + 1}. ${formatCountryLine(c)}\n`;
+    textOut += `${idx + 1}. ${formatCountryLine(c)}\n\n`;
   });
 
   return sendInstant(chatId, textOut.trim(), getKeyboardForChat(chatId));
@@ -469,7 +486,7 @@ async function sendCountryButtonsList(adminChatId) {
   for (const c of countries) {
     buttons.push([
       {
-        text: `${c.flag || "🌍"} ${c.country_name} (${formatAmount(c.price)} | ${c.total_capacity})`,
+        text: `${c.flag || "🌍"} ${c.country_name} (${formatAmount(c.rate)} | ${formatAmount(c.new_rate)} | ${formatAmount(c.spam_rate)} | ${c.total_capacity})`,
         callback_data: `cap_pick_${c.id}`,
       },
     ]);
@@ -477,7 +494,7 @@ async function sendCountryButtonsList(adminChatId) {
 
   return sendInstant(
     adminChatId,
-    `🌍 *${toStylishTitle("Select Country")}*\n━━━━━━━━━━━━━━━━━━━━\n_Price ও Capacity সেট করতে দেশের নামে চাপুন:_`,
+    `🌍 *${toStylishTitle("Select Country")}*\n━━━━━━━━━━━━━━━━━━━━\n_Rate, New Rate, Spam Rate ও Capacity সেট করতে দেশের নামে চাপুন:_`,
     {
       reply_markup: { inline_keyboard: buttons },
     },
@@ -2171,8 +2188,13 @@ bot.on("callback_query", async (query) => {
       ADMIN_ID,
       `✏️ *${toStylishTitle(`${c.flag || "🌍"} ${c.country_name}`)}*\n` +
         `━━━━━━━━━━━━━━━━━━━━\n` +
-        `বর্তমান: *${formatAmount(c.price)}* | Capacity: *${c.total_capacity}*\n\n` +
-        `Space দিয়ে *Price* ও *Capacity* লিখুন (যেমন: \`0.23 1200\`):`,
+        `বর্তমান:\n` +
+        `• Rate: *${formatAmount(c.rate)}*\n` +
+        `• New Rate: *${formatAmount(c.new_rate)}*\n` +
+        `• Spam Rate: *${formatAmount(c.spam_rate)}*\n` +
+        `• Capacity: *${c.total_capacity}*\n\n` +
+        `Space দিয়ে *Rate*, *New Rate*, *Spam Rate* ও *Capacity* লিখুন:\n` +
+        `\`0.23 0.25 0.15 1200\``,
       kb,
     );
     return bot.answerCallbackQuery(query.id);
@@ -2957,7 +2979,9 @@ bot.on("message", async (msg) => {
           {
             flag: parsed.flag,
             country_name: parsed.country_name,
-            price: 0,
+            rate: 0,
+            new_rate: 0,
+            spam_rate: 0,
             total_capacity: 0,
             is_active: true,
             updated_at: new Date().toISOString(),
@@ -2979,19 +3003,19 @@ bot.on("message", async (msg) => {
 
     await sendInstant(
       ADMIN_ID,
-      `✅ *${toStylishTitle("Country Added")}*\n━━━━━━━━━━━━━━━━━━━━\n${parsed.flag} *${parsed.country_name}*\n\nএখন *🌍 Capacity* চেপে দেশের নামে চাপ দিয়ে Price ও Capacity দিন।`,
+      `✅ *${toStylishTitle("Country Added")}*\n━━━━━━━━━━━━━━━━━━━━\n${parsed.flag} *${parsed.country_name}*\n\nএখন *🌍 Capacity* চেপে দেশের নামে চাপ দিয়ে Rate, New Rate, Spam Rate ও Capacity দিন।`,
       kb,
     );
     return sendCountryButtonsList(ADMIN_ID);
   }
 
-  // Set Price & Capacity: space দিয়ে (যেমন: 0.23 1200)
+  // Set Rate, New Rate, Spam Rate & Capacity: space দিয়ে (যেমন: 0.23 0.25 0.15 1200)
   if (
     Number(chatId) === Number(ADMIN_ID) &&
     currentState &&
     currentState.step === "ADMIN_AWAITING_COUNTRY_CAP"
   ) {
-    const parsed = parsePriceAndCapacity(text);
+    const parsed = parseRateNewSpamCapacity(text);
     const countryId = Number(currentState.active_report_id);
 
     if (!parsed.ok) {
@@ -3002,7 +3026,9 @@ bot.on("message", async (msg) => {
       const { data: updated } = await supabase
         .from("country_capacities")
         .update({
-          price: parsed.price,
+          rate: parsed.rate,
+          new_rate: parsed.new_rate,
+          spam_rate: parsed.spam_rate,
           total_capacity: parsed.total_capacity,
           updated_at: new Date().toISOString(),
         })
