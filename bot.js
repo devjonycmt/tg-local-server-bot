@@ -1,13 +1,16 @@
 const TelegramBot = require("node-telegram-bot-api");
 const { createClient } = require("@supabase/supabase-js");
 
-// Telegram Config
-const token = "9019875068:AAHjwxQYKjOS45H38BOU1uEFM5U2KGLVtQo";
-const ADMIN_ID = 7914950740;
+// Telegram Config (Railway Variables থেকে নিবে, না পেলে ফলব্যাক ব্যবহার করবে)
+const token =
+  process.env.BOT_TOKEN || "9019875068:AAHjwxQYKjOS45H38BOU1uEFM5U2KGLVtQo";
+const ADMIN_ID = Number(process.env.ADMIN_ID || 7914950740);
 
 // Supabase Config
-const SUPABASE_URL = "https://ztsnsysxknxjxjmrtdxa.supabase.co";
-const SUPABASE_KEY = "sb_publishable_NokoWs862pwVLDNBqpMTQQ_w2VJxh34";
+const SUPABASE_URL =
+  process.env.SUPABASE_URL || "https://ztsnsysxknxjxjmrtdxa.supabase.co";
+const SUPABASE_KEY =
+  process.env.SUPABASE_KEY || "sb_publishable_NokoWs862pwVLDNBqpMTQQ_w2VJxh34";
 
 const DEFAULT_HOLD_HOURS = 26;
 let inMemoryHoldHours = DEFAULT_HOLD_HOURS;
@@ -17,6 +20,10 @@ let lastHoldFetchMs = 0;
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
 const bot = new TelegramBot(token, { polling: true });
+
+bot.on("polling_error", (err) => {
+  console.error("Polling Error:", err?.code || err?.message || err);
+});
 
 process.on("unhandledRejection", (err) => {
   console.error("Unhandled Rejection:", err);
