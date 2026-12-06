@@ -341,13 +341,72 @@ function formatAmount(num) {
   return `$${formatNumberValue(num)}`;
 }
 
-// Simple Country Capacity Helpers (Flag, Country Name, Price, Total Capacity)
-function formatSimpleCountryLine(c) {
+// শুধু Flag ও Country Name আলাদা করে নেয় (যেমন: "🇨🇳 China" বা "🇧🇩 Bangladesh")
+function parseFlagAndCountry(rawInput) {
+  const trimmed = String(rawInput || "").trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      error: "❌ Flag এবং Country Name লিখুন (যেমন: `🇨🇳 China`)।",
+    };
+  }
+
+  const parts = trimmed.split(/\s+/);
+  let flag = "🌍";
+  let countryName = trimmed;
+
+  if (parts.length >= 2) {
+    flag = parts[0];
+    countryName = parts.slice(1).join(" ").trim();
+  }
+
+  if (!countryName) {
+    return { ok: false, error: "❌ Country Name লিখুন (যেমন: `🇨🇳 China`)।" };
+  }
+
+  return {
+    ok: true,
+    flag,
+    country_name: countryName,
+  };
+}
+
+// Space দিয়ে Price ও Capacity নেয় (যেমন: "0.23 1200")
+function parsePriceAndCapacity(rawInput) {
+  const parts = String(rawInput || "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  if (parts.length < 2) {
+    return {
+      ok: false,
+      error: "❌ Space দিয়ে Price এবং Capacity লিখুন। যেমন: `0.23 1200`",
+    };
+  }
+
+  const price = Number(parts[0]);
+  const capacity = Number(parts[1]);
+
+  if (isNaN(price) || price < 0 || isNaN(capacity) || capacity < 0) {
+    return {
+      ok: false,
+      error: "❌ সঠিক সংখ্যা লিখুন। যেমন: `0.23 1200`",
+    };
+  }
+
+  return {
+    ok: true,
+    price,
+    total_capacity: Math.round(capacity),
+  };
+}
+
+function formatCountryLine(c) {
   const flag = c.flag || "🌍";
   const price = formatAmount(c.price);
-  const totalCap = Number(c.total_capacity) || 0;
-  const offTag = c.is_active === false ? " _(Off)_" : "";
-  return `${flag} *${c.country_name}* — Price: *${price}* | Total Capacity: *${totalCap}*${offTag}`;
+  const cap = Number(c.total_capacity) || 0;
+  return `${flag} *${c.country_name}* — *${price}* | Capacity: *${cap}*`;
 }
 
 async function getAllCountries(onlyActive = false) {
@@ -368,104 +427,34 @@ async function getAllCountries(onlyActive = false) {
   return data || [];
 }
 
-// সহজ ফরম্যাট: Flag | Country Name | Price | Total Capacity
-// উদাহরণ: 🇧🇩 | Bangladesh | 0.19 | 50
-function parseSimpleCountryInput(inputText) {
-  const parts = String(inputText || "")
-    .split("|")
-    .map((p) => p.trim());
+// /capacity চাপলে লিস্ট দেখাবে
+async function sendCountryCapacityOverview(chatId) {
+  const countries = await getAllCountries(true);
 
-  if (parts.length < 4) {
-    return {
-      ok: false,
-      error:
-        "❌ ফরম্যাট সঠিক নয়। নিচের মতো করে পাঠান:\n`Flag | Country Name | Price | Total Capacity`\n\nউদাহরণ:\n`🇧🇩 | Bangladesh | 0.19 | 50`",
-    };
-  }
-
-  const flag = parts[0] || "🌍";
-  const countryName = parts[1];
-  const price = Number(parts[2]);
-  const totalCapacity = Number(parts[3]);
-
-  if (!countryName) {
-    return { ok: false, error: "❌ Country Name দিতে হবে।" };
-  }
-
-  if (isNaN(price) || price < 0 || isNaN(totalCapacity) || totalCapacity < 0) {
-    return {
-      ok: false,
-      error: "❌ Price এবং Total Capacity সঠিক সংখ্যা হতে হবে।",
-    };
-  }
-
-  return {
-    ok: true,
-    payload: {
-      flag,
-      country_name: countryName,
-      price,
-      total_capacity: Math.round(totalCapacity),
-      is_active: true,
-      updated_at: new Date().toISOString(),
-    },
-  };
-}
-
-async function sendCountryCapacityOverview(chatId, isAdminView = false) {
-  const allCountries = await getAllCountries(false);
-  const activeCountries = allCountries.filter((c) => c.is_active !== false);
-  const listToShow = isAdminView ? allCountries : activeCountries;
-
-  if (listToShow.length === 0) {
+  if (countries.length === 0) {
     return sendInstant(
       chatId,
-      `🌍 *${toStylishTitle("Country Capacity")}*\n` +
-        `━━━━━━━━━━━━━━━━━━━━\n` +
-        `_বর্তমানে কোনো দেশের ক্যাপাসিটি সেট করা হয়নি।_`,
-      isAdminView
-        ? {
-            reply_markup: {
-              inline_keyboard: [
-                [{ text: "➕ Add Country", callback_data: "cap_add_prompt" }],
-              ],
-            },
-          }
-        : getKeyboardForChat(chatId),
+      `🌍 *${toStylishTitle("Capacity")}*\n━━━━━━━━━━━━━━━━━━━━\n_এখনো কোনো দেশ যুক্ত করা হয়নি।_`,
+      getKeyboardForChat(chatId),
     );
   }
 
-  let textOut =
-    `🌍 *${toStylishTitle("Country Capacity")}*\n` + `━━━━━━━━━━━━━━━━━━━━\n\n`;
-
-  listToShow.forEach((c, idx) => {
-    textOut += `${idx + 1}. ${formatSimpleCountryLine(c)}\n`;
+  let textOut = `🌍 *${toStylishTitle("Capacity")}*\n━━━━━━━━━━━━━━━━━━━━\n\n`;
+  countries.forEach((c, idx) => {
+    textOut += `${idx + 1}. ${formatCountryLine(c)}\n`;
   });
 
-  const inlineRows = isAdminView
-    ? [
-        [
-          { text: "➕ Add Country", callback_data: "cap_add_prompt" },
-          { text: "⚙️ Edit Capacity", callback_data: "cap_manage_list" },
-        ],
-      ]
-    : [];
-
-  return sendInstant(
-    chatId,
-    textOut.trim(),
-    inlineRows.length > 0
-      ? { reply_markup: { inline_keyboard: inlineRows } }
-      : getKeyboardForChat(chatId),
-  );
+  return sendInstant(chatId, textOut.trim(), getKeyboardForChat(chatId));
 }
 
-async function sendCapacityManageList(adminChatId) {
+// Dashboard থেকে "🌍 Capacity" চাপলে দেশের নামের বাটন দেখাবে
+async function sendCountryButtonsList(adminChatId) {
   const countries = await getAllCountries(false);
+
   if (countries.length === 0) {
     return sendInstant(
       adminChatId,
-      `⚙️ *${toStylishTitle("Manage Capacity")}*\n━━━━━━━━━━━━━━━━━━━━\n_কোনো দেশ যুক্ত করা নেই।_`,
+      `🌍 *${toStylishTitle("Capacity")}*\n━━━━━━━━━━━━━━━━━━━━\n_কোনো দেশ যুক্ত করা নেই। আগে ➕ Add Country দিন।_`,
       {
         reply_markup: {
           inline_keyboard: [
@@ -476,72 +465,23 @@ async function sendCapacityManageList(adminChatId) {
     );
   }
 
-  let textOut =
-    `⚙️ *${toStylishTitle("Manage Capacity")}*\n` +
-    `━━━━━━━━━━━━━━━━━━━━\n` +
-    `_যেকোনো দেশ সিলেক্ট করে Total Capacity আপডেট বা ON/OFF করতে পারেন:_`;
-
-  const buttons = [
-    [{ text: "➕ Add Country", callback_data: "cap_add_prompt" }],
-  ];
-
+  const buttons = [];
   for (const c of countries) {
-    const icon = c.is_active === false ? "🔴" : "🟢";
     buttons.push([
       {
-        text: `${icon} ${c.flag || "🌍"} ${c.country_name} — ${formatAmount(c.price)} | Cap: ${c.total_capacity}`,
-        callback_data: `cap_item_${c.id}`,
+        text: `${c.flag || "🌍"} ${c.country_name} (${formatAmount(c.price)} | ${c.total_capacity})`,
+        callback_data: `cap_pick_${c.id}`,
       },
     ]);
   }
 
-  return sendInstant(adminChatId, textOut, {
-    reply_markup: { inline_keyboard: buttons },
-  });
-}
-
-async function sendSingleCountryControlCard(adminChatId, countryId) {
-  const { data: c, error } = await supabase
-    .from("country_capacities")
-    .select("*")
-    .eq("id", countryId)
-    .maybeSingle();
-
-  if (error || !c) {
-    return sendInstant(
-      adminChatId,
-      "❌ দেশের তথ্য পাওয়া যায়নি।",
-      getKeyboardForChat(adminChatId),
-    );
-  }
-
-  const cardText =
-    `⚙️ *${toStylishTitle("Country Control")}*\n` +
-    `━━━━━━━━━━━━━━━━━━━━\n` +
-    `${formatSimpleCountryLine(c)}`;
-
-  return sendInstant(adminChatId, cardText, {
-    reply_markup: {
-      inline_keyboard: [
-        [
-          { text: "➖ -10", callback_data: `cap_adj_${c.id}_-10` },
-          { text: "➕ +10", callback_data: `cap_adj_${c.id}_10` },
-          { text: "➕ +50", callback_data: `cap_adj_${c.id}_50` },
-        ],
-        [
-          { text: "✏️ Set Capacity", callback_data: `cap_setcap_${c.id}` },
-          {
-            text: c.is_active === false ? "🟢 Turn ON" : "🔴 Turn OFF",
-            callback_data: `cap_toggle_${c.id}`,
-          },
-        ],
-        [
-          { text: "🗑️ Delete", callback_data: `cap_del_${c.id}` },
-          { text: "⬅️ Back", callback_data: "cap_manage_list" },
-        ],
-      ],
+  return sendInstant(
+    adminChatId,
+    `🌍 *${toStylishTitle("Select Country")}*\n━━━━━━━━━━━━━━━━━━━━\n_Price ও Capacity সেট করতে দেশের নামে চাপুন:_`,
+    {
+      reply_markup: { inline_keyboard: buttons },
     },
-  });
+  );
 }
 
 function isUserBlocked(userState) {
@@ -1820,7 +1760,7 @@ async function sendAdminDashboardMenu(chatId) {
       `━━━━━━━━━━━━━━━━━━━━\n` +
       `• *Account Rate:* *${formatAmount(currentRate)}* / count\n` +
       `• *Success Hold Time:* *${formatNumberValue(currentHoldHours)}* hours\n` +
-      `• *Countries:* *${countries.length}* (Total Capacity: *${totalCap}*)\n` +
+      `• *Countries:* *${countries.length}* (Capacity: *${totalCap}*)\n` +
       `• *Pending Withdraws:* *${pendingCount}* (*${formatAmount(pendingTotalAmount)}*)\n\n` +
       `_প্রয়োজনীয় অপশনটি নির্বাচন করুন:_`,
     {
@@ -2008,10 +1948,7 @@ bot.onText(/^\/capacity(?:@[\w_]+)?(?:\s|$)/i, async (msg) => {
   const userState = await getUserState(chatId);
   if (isUserBlocked(userState)) return sendBlockedWarning(chatId);
 
-  return sendCountryCapacityOverview(
-    chatId,
-    Number(chatId) === Number(ADMIN_ID),
-  );
+  return sendCountryCapacityOverview(chatId);
 });
 
 // Commands
@@ -2193,11 +2130,11 @@ bot.on("callback_query", async (query) => {
     return sendBlockedWarning(clickerChatId);
   }
 
-  // Country Capacity Callbacks
+  // Country & Capacity Callbacks
   if (data === "cap_manage_list") {
     if (Number(clickerChatId) !== Number(ADMIN_ID))
       return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
-    await sendCapacityManageList(ADMIN_ID);
+    await sendCountryButtonsList(ADMIN_ID);
     return bot.answerCallbackQuery(query.id);
   } else if (data === "cap_add_prompt") {
     if (Number(clickerChatId) !== Number(ADMIN_ID))
@@ -2207,90 +2144,38 @@ bot.on("callback_query", async (query) => {
       ADMIN_ID,
       `🌍 *${toStylishTitle("Add Country")}*\n` +
         `━━━━━━━━━━━━━━━━━━━━\n` +
-        `নিচের ফরম্যাটে পাঠান:\n` +
-        `\`Flag | Country Name | Price | Total Capacity\`\n\n` +
-        `*উদাহরণ:*\n` +
-        `\`🇧🇩 | Bangladesh | 0.19 | 50\``,
+        `শুধু Flag ও Country Name লিখুন (যেমন: \`🇨🇳 China\`):`,
       kb,
     );
     return bot.answerCallbackQuery(query.id);
-  } else if (data.startsWith("cap_item_")) {
+  } else if (data.startsWith("cap_pick_")) {
     if (Number(clickerChatId) !== Number(ADMIN_ID))
       return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
     const countryId = Number(data.split("_")[2]);
-    await sendSingleCountryControlCard(ADMIN_ID, countryId);
-    return bot.answerCallbackQuery(query.id);
-  } else if (data.startsWith("cap_adj_")) {
-    if (Number(clickerChatId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
-    const [, , countryIdStr, deltaStr] = data.split("_");
-    const countryId = Number(countryIdStr);
-    const delta = Number(deltaStr);
-
     const { data: c } = await supabase
       .from("country_capacities")
-      .select("total_capacity")
+      .select("*")
       .eq("id", countryId)
       .maybeSingle();
 
-    if (c) {
-      const nextCap = Math.max(0, Number(c.total_capacity || 0) + delta);
-      await supabase
-        .from("country_capacities")
-        .update({
-          total_capacity: nextCap,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", countryId);
+    if (!c) {
+      return bot.answerCallbackQuery(query.id, { text: "দেশ পাওয়া যায়নি" });
     }
 
-    await sendSingleCountryControlCard(ADMIN_ID, countryId);
-    return bot.answerCallbackQuery(query.id, { text: "Capacity আপডেট হয়েছে" });
-  } else if (data.startsWith("cap_setcap_")) {
-    if (Number(clickerChatId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
-    const countryId = Number(data.split("_")[2]);
     await upsertUserState(ADMIN_ID, {
       step: "ADMIN_AWAITING_COUNTRY_CAP",
       active_report_id: countryId,
     });
+
     await sendInstant(
       ADMIN_ID,
-      `✏️ *${toStylishTitle("Set Total Capacity")}*\n━━━━━━━━━━━━━━━━━━━━\nনতুন *Total Capacity* সংখ্যা লিখে পাঠান:`,
+      `✏️ *${toStylishTitle(`${c.flag || "🌍"} ${c.country_name}`)}*\n` +
+        `━━━━━━━━━━━━━━━━━━━━\n` +
+        `বর্তমান: *${formatAmount(c.price)}* | Capacity: *${c.total_capacity}*\n\n` +
+        `Space দিয়ে *Price* ও *Capacity* লিখুন (যেমন: \`0.23 1200\`):`,
       kb,
     );
     return bot.answerCallbackQuery(query.id);
-  } else if (data.startsWith("cap_toggle_")) {
-    if (Number(clickerChatId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
-    const countryId = Number(data.split("_")[2]);
-    const { data: c } = await supabase
-      .from("country_capacities")
-      .select("is_active")
-      .eq("id", countryId)
-      .maybeSingle();
-
-    if (c) {
-      await supabase
-        .from("country_capacities")
-        .update({
-          is_active: c.is_active === false ? true : false,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", countryId);
-    }
-
-    await sendSingleCountryControlCard(ADMIN_ID, countryId);
-    return bot.answerCallbackQuery(query.id, {
-      text: "স্ট্যাটাস পরিবর্তন হয়েছে",
-    });
-  } else if (data.startsWith("cap_del_")) {
-    if (Number(clickerChatId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
-    const countryId = Number(data.split("_")[2]);
-    await supabase.from("country_capacities").delete().eq("id", countryId);
-    await sendCapacityManageList(ADMIN_ID);
-    return bot.answerCallbackQuery(query.id, { text: "মুছে ফেলা হয়েছে" });
   }
 
   if (data === "wd_history") {
@@ -3036,72 +2921,86 @@ bot.on("message", async (msg) => {
 
   if (!text) return;
 
-  // Simple Country Add Input
+  // Add Country: শুধু Flag ও Country Name (যেমন: 🇨🇳 China)
   if (
     Number(chatId) === Number(ADMIN_ID) &&
     currentState &&
     currentState.step === "ADMIN_AWAITING_COUNTRY_ADD"
   ) {
-    const parsed = parseSimpleCountryInput(text);
+    const parsed = parseFlagAndCountry(text);
     if (!parsed.ok) {
       return sendInstant(ADMIN_ID, parsed.error, kb);
     }
 
-    const { error } = await supabase
-      .from("country_capacities")
-      .upsert(parsed.payload, { onConflict: "country_name" });
+    const { error } = await supabase.from("country_capacities").upsert(
+      {
+        flag: parsed.flag,
+        country_name: parsed.country_name,
+        is_active: true,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: "country_name" },
+    );
 
     await upsertUserState(ADMIN_ID, { step: "VERIFIED" });
 
     if (error) {
-      console.error("Country Upsert Error:", error);
-      return sendInstant(ADMIN_ID, "❌ সেভ করা যায়নি।", kb);
+      console.error("Country Add Error:", error);
+      return sendInstant(ADMIN_ID, "❌ দেশ যুক্ত করা যায়নি।", kb);
     }
 
     await sendInstant(
       ADMIN_ID,
-      `✅ *${toStylishTitle("Saved")}*\n━━━━━━━━━━━━━━━━━━━━\n${formatSimpleCountryLine(parsed.payload)}`,
+      `✅ *${toStylishTitle("Country Added")}*\n━━━━━━━━━━━━━━━━━━━━\n${parsed.flag} *${parsed.country_name}*\n\nএখন *🌍 Capacity* চেপে দেশের নামে চাপ দিয়ে Price ও Capacity দিন।`,
       kb,
     );
-    return sendCapacityManageList(ADMIN_ID);
+    return sendCountryButtonsList(ADMIN_ID);
   }
 
-  // Simple Country Capacity Update Input
+  // Set Price & Capacity: space দিয়ে (যেমন: 0.23 1200)
   if (
     Number(chatId) === Number(ADMIN_ID) &&
     currentState &&
     currentState.step === "ADMIN_AWAITING_COUNTRY_CAP"
   ) {
-    const nextCap = Number(text.trim());
+    const parsed = parsePriceAndCapacity(text);
     const countryId = Number(currentState.active_report_id);
 
-    if (isNaN(nextCap) || nextCap < 0) {
-      return sendInstant(
-        ADMIN_ID,
-        "❌ অনুগ্রহ করে ০ বা তার বেশি সঠিক সংখ্যা লিখুন।",
-        kb,
-      );
+    if (!parsed.ok) {
+      return sendInstant(ADMIN_ID, parsed.error, kb);
     }
 
     if (countryId) {
-      await supabase
+      const { data: updated } = await supabase
         .from("country_capacities")
         .update({
-          total_capacity: Math.round(nextCap),
+          price: parsed.price,
+          total_capacity: parsed.total_capacity,
           updated_at: new Date().toISOString(),
         })
-        .eq("id", countryId);
+        .eq("id", countryId)
+        .select()
+        .maybeSingle();
+
+      await upsertUserState(ADMIN_ID, {
+        step: "VERIFIED",
+        active_report_id: null,
+      });
+
+      if (updated) {
+        return sendInstant(
+          ADMIN_ID,
+          `✅ *${toStylishTitle("Updated")}*\n━━━━━━━━━━━━━━━━━━━━\n${formatCountryLine(updated)}`,
+          kb,
+        );
+      }
     }
 
     await upsertUserState(ADMIN_ID, {
       step: "VERIFIED",
       active_report_id: null,
     });
-
-    if (countryId) {
-      return sendSingleCountryControlCard(ADMIN_ID, countryId);
-    }
-    return sendCapacityManageList(ADMIN_ID);
+    return sendCountryButtonsList(ADMIN_ID);
   }
 
   if (
@@ -3118,7 +3017,7 @@ bot.on("message", async (msg) => {
     currentState &&
     currentState.step === "ADMIN_AWAITING_USER_INFO_ID"
   ) {
-    await upsertUserState(chatId, { step: "VERIFIED" });
+    await upsertUserState(ADMIN_ID, { step: "VERIFIED" });
     return sendUserInfoCard(ADMIN_ID, text.trim());
   }
 
