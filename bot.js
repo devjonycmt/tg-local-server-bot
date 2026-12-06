@@ -342,6 +342,78 @@ function formatAmount(num) {
   return `$${formatNumberValue(num)}`;
 }
 
+// নম্বর থেকে Country Code বের করে (যেমন: 880 = Bangladesh/BD, 86 = China)
+function detectCountryFromNumber(phoneInput, countries = []) {
+  const digits = normalizePhoneDigits(phoneInput);
+  if (!digits) {
+    return { country: null, dialCode: null, digits };
+  }
+
+  const knownCodes = [
+    { code: "880", names: ["bangladesh", "bd"] },
+    { code: "86", names: ["china", "cn"] },
+    { code: "1", names: ["usa", "canada", "usa/canada", "us", "ca"] },
+    { code: "91", names: ["india", "in"] },
+    { code: "44", names: ["uk", "united kingdom", "gb"] },
+    { code: "92", names: ["pakistan", "pk"] },
+    { code: "62", names: ["indonesia", "id"] },
+    { code: "84", names: ["vietnam", "vn"] },
+    { code: "66", names: ["thailand", "th"] },
+    { code: "60", names: ["malaysia", "my"] },
+    { code: "966", names: ["saudi arabia", "saudi", "ksa"] },
+    { code: "971", names: ["uae", "dubai"] },
+  ];
+
+  // প্রথমে DB-তে থাকা দেশের নাম বা কোডের সাথে মেলানোর চেষ্টা
+  for (const c of countries) {
+    const lowerName = String(c.country_name || "")
+      .trim()
+      .toLowerCase();
+    const matchedCodeObj = knownCodes.find((item) =>
+      item.names.some(
+        (n) =>
+          lowerName === n || lowerName.includes(n) || n.includes(lowerName),
+      ),
+    );
+    if (matchedCodeObj && digits.startsWith(matchedCodeObj.code)) {
+      return { country: c, dialCode: matchedCodeObj.code, digits };
+    }
+  }
+
+  // DB-তে নাম না মিললেও কোড অনুযায়ী খুঁজে দেখা
+  for (const item of knownCodes) {
+    if (digits.startsWith(item.code)) {
+      const matchedDbCountry = countries.find((c) => {
+        const lowerName = String(c.country_name || "")
+          .trim()
+          .toLowerCase();
+        return item.names.some(
+          (n) =>
+            lowerName === n || lowerName.includes(n) || n.includes(lowerName),
+        );
+      });
+      return {
+        country: matchedDbCountry || null,
+        dialCode: item.code,
+        digits,
+      };
+    }
+  }
+
+  return { country: null, dialCode: null, digits };
+}
+
+function getCountryRateForReport(country, fallbackRate = 0) {
+  if (!country) return Number(fallbackRate) || 0;
+  const r = Number(country.rate);
+  if (!isNaN(r) && r > 0) return r;
+  const nr = Number(country.new_rate);
+  if (!isNaN(nr) && nr > 0) return nr;
+  const sr = Number(country.spam_rate);
+  if (!isNaN(sr) && sr > 0) return sr;
+  return Number(fallbackRate) || 0;
+}
+
 // শুধু Flag ও Country Name আলাদা করে নেয় (যেমন: "🇨🇳 China")
 function parseFlagAndCountry(rawInput) {
   const trimmed = String(rawInput || "").trim();
@@ -584,6 +656,7 @@ async function upsertUserState(chatId, data) {
     if (error.code === "PGRST204") {
       const safePayload = { ...payload };
       delete safePayload.is_blocked;
+      delete safePayload.wallet_balance;
       const { error: retryErr } = await supabase
         .from("name_verifications")
         .upsert(safePayload, { onConflict: "chat_id" });
@@ -627,6 +700,9 @@ async function updateReportById(reportId, updates) {
       delete safeUpdates.hold_expires_at;
       delete safeUpdates.review_expires_at;
       delete safeUpdates.digit_verified_at;
+      delete safeUpdates.country_id;
+      delete safeUpdates.country_name;
+      delete safeUpdates.rate_earned;
       const { error: retryErr } = await supabase
         .from("user_reports")
         .update(safeUpdates)
@@ -667,6 +743,7 @@ async function getTodayAdminReportCounts() {
   return { pending, success, frozen };
 }
 
+// 26 ঘণ্টা পর ম্যাচিউর হলে সংশ্লিষ্ট দেশের রেট অনুযায়ী ওয়ালেটে ডলার যোগ করে
 async function processMatured26hReports(
   targetChatId = null,
   notifyUser = true,
@@ -683,16 +760,33 @@ async function processMatured26hReports(
   const { data: pending26hRows, error } = await query;
   if (error || !pending26hRows || pending26hRows.length === 0) return;
 
-  const currentHoldHours = await getHoldHours();
+  const [currentHoldHours, fallbackRate, countries] = await Promise.all([
+    getHoldHours(),
+    getUserWorkRate(),
+    getAllCountries(false),
+  ]);
+
   const nowMs = Date.now();
   const maturedByUser = {};
 
   for (const row of pending26hRows) {
     const expiryMs = getHoldExpiryMs(row, currentHoldHours);
     if (expiryMs <= nowMs) {
+      const matchedCountry =
+        countries.find((c) => Number(c.id) === Number(row.country_id)) ||
+        detectCountryFromNumber(row.report_number, countries).country;
+
+      const rowRate =
+        Number(row.rate_earned) > 0
+          ? Number(row.rate_earned)
+          : getCountryRateForReport(matchedCountry, fallbackRate);
+
       const maturedTime = getDhakaTimeInfo();
       await updateReportById(row.id, {
         status: "DIGIT_SUCCESS",
+        country_id: matchedCountry?.id || row.country_id || null,
+        country_name: matchedCountry?.country_name || row.country_name || null,
+        rate_earned: rowRate,
         report_date: row.report_date || maturedTime.reportDate,
         report_month: row.report_month || maturedTime.reportMonth,
         created_at_dhaka: row.created_at_dhaka || maturedTime.fullDateTime,
@@ -701,23 +795,30 @@ async function processMatured26hReports(
       if (!maturedByUser[row.chat_id]) {
         maturedByUser[row.chat_id] = [];
       }
-      maturedByUser[row.chat_id].push(row);
+      maturedByUser[row.chat_id].push({ ...row, _earnedDollar: rowRate });
     }
   }
 
   for (const [uidStr, maturedList] of Object.entries(maturedByUser)) {
     const uid = Number(uidStr);
     const addedCount = maturedList.length;
+    const addedDollar = maturedList.reduce(
+      (sum, item) => sum + (Number(item._earnedDollar) || 0),
+      0,
+    );
     const userState = await getUserState(uid);
 
     const nextSuccessCount = Number(userState?.success_count || 0) + addedCount;
     const nextWithdrawableCount =
       Number(userState?.withdrawable_count || 0) + addedCount;
+    const nextWalletBalance =
+      Number(userState?.wallet_balance || 0) + addedDollar;
 
     await upsertUserState(uid, {
       step: "VERIFIED",
       success_count: nextSuccessCount,
       withdrawable_count: nextWithdrawableCount,
+      wallet_balance: nextWalletBalance,
     });
 
     if (notifyUser) {
@@ -727,13 +828,14 @@ async function processMatured26hReports(
         .join(", ");
       await sendInstant(
         uid,
-        `✅ *${toStylishTitle("Verification Approved")}*\n` +
+        `✅ *${toStylishTitle("Wallet Dollar Added")}*\n` +
           `━━━━━━━━━━━━━━━━━━━━\n` +
           `📱 *Numbers:* ${numbersText}\n` +
           `• *Newly Approved:* *+${addedCount}*\n` +
-          `• *Current Success:* *${nextSuccessCount}*\n` +
+          `• *Added to Wallet:* *+${formatAmount(addedDollar)}*\n` +
+          `• *Wallet Balance:* *${formatAmount(nextWalletBalance)}*\n` +
           `• *Remaining Pending:* *${remainingPending.count}*\n\n` +
-          `আপনার অনুমোদিত রিপোর্টগুলো সফল হিসেবে যুক্ত হয়েছে।`,
+          `২৬ ঘণ্টা পূর্ণ হওয়ায় নির্ধারিত রেট অনুযায়ী ডলার আপনার ওয়ালেটে যুক্ত হয়েছে।`,
         getKeyboardForChat(uid),
       ).catch(() => {});
     }
@@ -772,49 +874,112 @@ async function getPending26hInfo(chatId) {
   };
 }
 
-async function getSyncedWithdrawableCount(chatId, currentUserState = null) {
+// ইউজারের প্রকৃত Wallet Balance ও Withdrawable Count হিসাব করে (country rate অনুযায়ী)
+async function getUserWalletSummary(chatId, currentUserState = null) {
   await processMatured26hReports(chatId, true);
 
-  const state = currentUserState || (await getUserState(chatId));
-  const storedCount = Number(state?.withdrawable_count || 0);
+  const [state, fallbackRate, countries, unlinkedRes] = await Promise.all([
+    currentUserState || getUserState(chatId),
+    getUserWorkRate(),
+    getAllCountries(false),
+    supabase
+      .from("user_reports")
+      .select("*")
+      .eq("chat_id", chatId)
+      .eq("status", "DIGIT_SUCCESS")
+      .is("withdrawal_id", null),
+  ]);
 
-  const { data: unlinkedSuccess, error } = await supabase
-    .from("user_reports")
-    .select("id")
-    .eq("chat_id", chatId)
-    .eq("status", "DIGIT_SUCCESS")
-    .is("withdrawal_id", null);
+  const unlinkedRows = unlinkedRes.error ? [] : unlinkedRes.data || [];
+  let computedDollar = 0;
 
-  if (error) return storedCount;
-
-  const dbUnlinkedCount = (unlinkedSuccess || []).length;
-  const syncedCount = Math.max(storedCount, dbUnlinkedCount);
-
-  if (state && syncedCount !== storedCount) {
-    await upsertUserState(chatId, { withdrawable_count: syncedCount });
+  for (const r of unlinkedRows) {
+    if (Number(r.rate_earned) > 0) {
+      computedDollar += Number(r.rate_earned);
+    } else {
+      const matchedCountry =
+        countries.find((c) => Number(c.id) === Number(r.country_id)) ||
+        detectCountryFromNumber(r.report_number, countries).country;
+      computedDollar += getCountryRateForReport(matchedCountry, fallbackRate);
+    }
   }
 
-  return syncedCount;
+  const storedCount = Number(state?.withdrawable_count || 0);
+  const availCount = Math.max(storedCount, unlinkedRows.length);
+
+  const storedWallet = Number(state?.wallet_balance);
+  const hasStoredWallet = !isNaN(storedWallet) && storedWallet > 0;
+  const walletBalance =
+    availCount <= 0
+      ? 0
+      : hasStoredWallet
+        ? Math.max(storedWallet, computedDollar)
+        : computedDollar;
+
+  if (state) {
+    const updates = {};
+    if (availCount !== storedCount) updates.withdrawable_count = availCount;
+    if (!isNaN(storedWallet) && Math.abs(walletBalance - storedWallet) > 1e-6) {
+      updates.wallet_balance = walletBalance;
+    }
+    if (Object.keys(updates).length > 0) {
+      await upsertUserState(chatId, updates);
+    }
+  }
+
+  return {
+    availCount,
+    walletBalance,
+    unlinkedReports: unlinkedRows,
+  };
 }
 
-async function createUserReport(chatId, fullName, reportNumber) {
-  const timeInfo = getDhakaTimeInfo();
+async function getSyncedWithdrawableCount(chatId, currentUserState = null) {
+  const summary = await getUserWalletSummary(chatId, currentUserState);
+  return summary.availCount;
+}
 
-  const { data, error } = await supabase
+async function createUserReport(
+  chatId,
+  fullName,
+  reportNumber,
+  countryInfo = null,
+) {
+  const timeInfo = getDhakaTimeInfo();
+  const payload = {
+    chat_id: chatId,
+    full_name: fullName,
+    report_number: reportNumber,
+    report_date: timeInfo.reportDate,
+    report_month: timeInfo.reportMonth,
+    created_at_dhaka: timeInfo.fullDateTime,
+    status: "PENDING",
+  };
+
+  if (countryInfo?.country) {
+    payload.country_id = countryInfo.country.id;
+    payload.country_name = countryInfo.country.country_name;
+    payload.rate_earned = getCountryRateForReport(countryInfo.country, 0);
+  }
+
+  let { data, error } = await supabase
     .from("user_reports")
-    .insert([
-      {
-        chat_id: chatId,
-        full_name: fullName,
-        report_number: reportNumber,
-        report_date: timeInfo.reportDate,
-        report_month: timeInfo.reportMonth,
-        created_at_dhaka: timeInfo.fullDateTime,
-        status: "PENDING",
-      },
-    ])
+    .insert([payload])
     .select()
     .single();
+
+  if (error && error.code === "PGRST204") {
+    delete payload.country_id;
+    delete payload.country_name;
+    delete payload.rate_earned;
+    const retry = await supabase
+      .from("user_reports")
+      .insert([payload])
+      .select()
+      .single();
+    data = retry.data;
+    error = retry.error;
+  }
 
   if (error) {
     console.error("Supabase Report Insert Error:", error);
@@ -823,14 +988,74 @@ async function createUserReport(chatId, fullName, reportNumber) {
   return data;
 }
 
-// সরাসরি মেসেজে নম্বর পাঠালে সেটি রিপোর্ট হিসেবে গ্রহণ করে
+// সরাসরি মেসেজে নম্বর পাঠালে Country + Capacity চেক করে রিপোর্ট গ্রহণ করে
 async function handleDirectReportSubmission(
   chatId,
   cleanNumber,
   reporterName,
   kb,
 ) {
-  const savedReport = await createUserReport(chatId, reporterName, cleanNumber);
+  const [countries, fallbackRate] = await Promise.all([
+    getAllCountries(true),
+    getUserWorkRate(),
+  ]);
+
+  const detected = detectCountryFromNumber(cleanNumber, countries);
+  const matchedCountry = detected.country;
+
+  if (!matchedCountry) {
+    const codeHint = detected.dialCode ? ` (+${detected.dialCode})` : "";
+    return sendInstant(
+      chatId,
+      `❌ *${toStylishTitle("Country Not Supported")}*\n` +
+        `━━━━━━━━━━━━━━━━━━━━\n` +
+        `📱 *Number:* \`${cleanNumber}\`${codeHint}\n` +
+        `_এই নম্বরটির দেশের জন্য বর্তমানে কোনো Capacity বা Rate সেট করা নেই।_`,
+      kb,
+    );
+  }
+
+  const currentCap = Number(matchedCountry.total_capacity) || 0;
+  if (currentCap <= 0) {
+    return sendInstant(
+      chatId,
+      `🚫 *${toStylishTitle("Capacity Full")}*\n` +
+        `━━━━━━━━━━━━━━━━━━━━\n` +
+        `${matchedCountry.flag || "🌍"} *${matchedCountry.country_name}*\n` +
+        `• *Remaining Capacity:* *0*\n\n` +
+        `_এই দেশে বর্তমানে কোনো Capacity বাকি নেই।_`,
+      kb,
+    );
+  }
+
+  // Capacity 1 কমানো হচ্ছে
+  const nextCap = Math.max(0, currentCap - 1);
+  const { error: capErr } = await supabase
+    .from("country_capacities")
+    .update({
+      total_capacity: nextCap,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", matchedCountry.id);
+
+  if (capErr) {
+    console.error("Capacity Deduct Error:", capErr);
+    return sendInstant(
+      chatId,
+      "❌ Capacity আপডেট করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।",
+      kb,
+    );
+  }
+
+  const assignedRate = getCountryRateForReport(matchedCountry, fallbackRate);
+  const savedReport = await createUserReport(
+    chatId,
+    reporterName,
+    cleanNumber,
+    {
+      country: { ...matchedCountry, rate: assignedRate },
+    },
+  );
   const reportId = savedReport?.id || 0;
 
   await Promise.all([
@@ -841,7 +1066,13 @@ async function handleDirectReportSubmission(
     }),
     sendInstant(
       chatId,
-      `✅ *${toStylishTitle("Number Submitted")}*\n━━━━━━━━━━━━━━━━━━━━\n📱 *Number:* \`${cleanNumber}\`\n_আপনার নম্বরটি রিপোর্ট হিসেবে জমা হয়েছে। অনুগ্রহ করে অপেক্ষা করুন।_`,
+      `✅ *${toStylishTitle("Number Submitted")}*\n` +
+        `━━━━━━━━━━━━━━━━━━━━\n` +
+        `📱 *Number:* \`${cleanNumber}\`\n` +
+        `🌍 *Country:* ${matchedCountry.flag || "🌍"} *${matchedCountry.country_name}*\n` +
+        `💵 *Rate:* *${formatAmount(assignedRate)}*\n` +
+        `📦 *Left Capacity:* *${nextCap}*\n\n` +
+        `_আপনার নম্বরটি জমা হয়েছে। ${formatNumberValue(await getHoldHours())} ঘণ্টা পর সফল হলে ওয়ালেটে ডলার যুক্ত হবে।_`,
       kb,
     ),
   ]);
@@ -851,7 +1082,9 @@ async function handleDirectReportSubmission(
     `📥 *${toStylishTitle("New Number Received")}*\n` +
       `━━━━━━━━━━━━━━━━━━━━\n` +
       `👤 *Name:* *${reporterName}*\n` +
-      `🆔 *TG ID:* \`${chatId}\`` +
+      `🆔 *TG ID:* \`${chatId}\`\n` +
+      `🌍 *Country:* ${matchedCountry.flag || "🌍"} *${matchedCountry.country_name}*\n` +
+      `💵 *Rate:* *${formatAmount(assignedRate)}* · 📦 *Left Cap:* *${nextCap}*` +
       `${highlightNumberBlock(cleanNumber)}`,
     {
       parse_mode: "Markdown",
@@ -1602,18 +1835,16 @@ async function sendUserInfoCard(
 
   const [
     userState,
-    rate,
     holdHours,
     pending26h,
-    availCount,
+    walletSummary,
     reportsRes,
     withdrawsRes,
   ] = await Promise.all([
     getUserState(parsedId),
-    getUserWorkRate(),
     getHoldHours(),
     getPending26hInfo(parsedId),
-    getSyncedWithdrawableCount(parsedId),
+    getUserWalletSummary(parsedId),
     supabase.from("user_reports").select("id, status").eq("chat_id", parsedId),
     supabase
       .from("withdrawals")
@@ -1621,7 +1852,8 @@ async function sendUserInfoCard(
       .eq("chat_id", parsedId),
   ]);
 
-  const balance = availCount * rate;
+  const availCount = walletSummary.availCount;
+  const balance = walletSummary.walletBalance;
   const userReports = reportsRes.data || [];
   const userWithdraws = withdrawsRes.data || [];
 
@@ -2031,6 +2263,7 @@ bot.onText(/\/start/, async (msg) => {
       step: "VERIFIED",
       success_count: existingUser?.success_count || 0,
       withdrawable_count: existingUser?.withdrawable_count || 0,
+      wallet_balance: Number(existingUser?.wallet_balance) || 0,
     });
     return sendInstant(
       chatId,
@@ -2060,12 +2293,10 @@ bot.onText(/\/start/, async (msg) => {
   ) {
     const displayName = existingUser.full_name || tgName;
     const count = existingUser.success_count || 0;
-    const [pending26h, availCount, rate] = await Promise.all([
+    const [pending26h, walletSummary] = await Promise.all([
       getPending26hInfo(chatId),
-      getSyncedWithdrawableCount(chatId, existingUser),
-      getUserWorkRate(),
+      getUserWalletSummary(chatId, existingUser),
     ]);
-    const balance = availCount * rate;
 
     upsertUserState(chatId, { full_name: displayName, step: "VERIFIED" }).catch(
       () => {},
@@ -2078,7 +2309,7 @@ bot.onText(/\/start/, async (msg) => {
         `🟢 *Account:* *Verified Member*\n` +
         `🏆 *Success Count:* *${count}*\n` +
         `⏳ *Pending Count:* *${pending26h.count}*\n` +
-        `💰 *Balance:* *${formatAmount(balance)}*\n` +
+        `💰 *Wallet Balance:* *${formatAmount(walletSummary.walletBalance)}*\n` +
         `━━━━━━━━━━━━━━━━━━━━\n` +
         `_রিপোর্ট জমা দিতে সরাসরি Number লিখে পাঠান।_\n` +
         `🤝 _Thank you for working with NEXA TG SELL!_`,
@@ -2103,6 +2334,7 @@ bot.onText(/\/start/, async (msg) => {
     step: "PENDING_VERIFY",
     success_count: 0,
     withdrawable_count: 0,
+    wallet_balance: 0,
   });
 
   await sendInstant(
@@ -2445,6 +2677,7 @@ bot.on("callback_query", async (query) => {
       step: "VERIFIED",
       success_count: userRecord?.success_count || 0,
       withdrawable_count: userRecord?.withdrawable_count || 0,
+      wallet_balance: Number(userRecord?.wallet_balance) || 0,
     });
 
     bot.sendMessage(
@@ -2551,11 +2784,14 @@ bot.on("callback_query", async (query) => {
     const reportId = Number(reportIdStr);
     const targetUserId = Number(userIdStr);
 
-    const [report, userState, activeHoldHours] = await Promise.all([
-      getReportById(reportId),
-      getUserState(targetUserId),
-      getHoldHours(),
-    ]);
+    const [report, userState, activeHoldHours, fallbackRate, countries] =
+      await Promise.all([
+        getReportById(reportId),
+        getUserState(targetUserId),
+        getHoldHours(),
+        getUserWorkRate(),
+        getAllCountries(false),
+      ]);
 
     if (
       report?.status === "PENDING_26H" ||
@@ -2565,6 +2801,15 @@ bot.on("callback_query", async (query) => {
         text: "ইতিমধ্যেই প্রসেস করা হয়েছে।",
       });
     }
+
+    const matchedCountry =
+      countries.find((c) => Number(c.id) === Number(report?.country_id)) ||
+      detectCountryFromNumber(report?.report_number, countries).country;
+
+    const earnedRate =
+      Number(report?.rate_earned) > 0
+        ? Number(report.rate_earned)
+        : getCountryRateForReport(matchedCountry, fallbackRate);
 
     const holdDurationMs = activeHoldHours * 60 * 60 * 1000;
     const targetTgName =
@@ -2577,6 +2822,10 @@ bot.on("callback_query", async (query) => {
     await Promise.all([
       updateReportById(reportId, {
         status: "PENDING_26H",
+        country_id: matchedCountry?.id || report?.country_id || null,
+        country_name:
+          matchedCountry?.country_name || report?.country_name || null,
+        rate_earned: earnedRate,
         report_date: report?.report_date || timeInfo.reportDate,
         report_month: report?.report_month || timeInfo.reportMonth,
         created_at_dhaka: report?.created_at_dhaka || timeInfo.fullDateTime,
@@ -2599,11 +2848,12 @@ bot.on("callback_query", async (query) => {
           `━━━━━━━━━━━━━━━━━━━━\n` +
           `📱 *Number:* \`${numberVal}\`\n` +
           `🔢 *Digit:* \`${digitVal}\`\n` +
+          `💵 *Country Rate:* *${formatAmount(earnedRate)}*\n` +
           `🕒 *Time:* _${timeInfo.fullDateTime}_\n` +
           `• *Approved Success:* *${currentSuccessCount}*\n` +
           `• *${formatNumberValue(activeHoldHours)}h Pending:* *${pending26hInfo.count}* (*${pending26hInfo.remainingText}*)\n` +
           `━━━━━━━━━━━━━━━━━━━━\n` +
-          `🎉 আপনার অ্যাকাউন্টটি **Success হিসেবে জমা হয়েছে**। এখন মূল হিসাব ও ব্যালেন্সে যুক্ত হওয়ার জন্য **${formatNumberValue(activeHoldHours)} ঘণ্টা** অপেক্ষা করতে হবে।`,
+          `🎉 আপনার অ্যাকাউন্টটি **Success হিসেবে জমা হয়েছে**। এখন ওয়ালেটে *${formatAmount(earnedRate)}* যুক্ত হওয়ার জন্য **${formatNumberValue(activeHoldHours)} ঘণ্টা** অপেক্ষা করতে হবে।`,
         { parse_mode: "Markdown", ...getKeyboardForChat(targetUserId) },
       )
       .catch(() => {});
@@ -2617,6 +2867,7 @@ bot.on("callback_query", async (query) => {
         `${highlightNumberBlock(numberVal)}` +
         `${highlightSuccessBox("SUCCESS")}` +
         `🔢 *Digit:* \`${digitVal}\`\n` +
+        `💵 *Rate:* *${formatAmount(earnedRate)}*\n` +
         `🕒 *Time:* _${timeInfo.fullDateTime}_\n` +
         `🏆 *Success Count:* *${currentSuccessCount}*\n` +
         `⏳ *${formatNumberValue(activeHoldHours)}h Pending:* *${pending26hInfo.count}* (*${pending26hInfo.remainingText}*)`,
@@ -2773,11 +3024,9 @@ bot.on("callback_query", async (query) => {
       return bot.answerCallbackQuery(query.id);
     }
   } else if (data === "wd_start") {
-    const [availCount, rate] = await Promise.all([
-      getSyncedWithdrawableCount(clickerChatId),
-      getUserWorkRate(),
-    ]);
-    const balance = availCount * rate;
+    const summary = await getUserWalletSummary(clickerChatId);
+    const availCount = summary.availCount;
+    const balance = summary.walletBalance;
 
     if (availCount <= 0 || balance <= 0) {
       return bot.answerCallbackQuery(query.id, {
@@ -2788,7 +3037,7 @@ bot.on("callback_query", async (query) => {
 
     await sendInstant(
       clickerChatId,
-      `🟡 *${toStylishTitle("Select Payment Method")}*\n━━━━━━━━━━━━━━━━━━━━\n🔢 *Count:* *${availCount}*\n💰 *Balance:* *${formatAmount(balance)}*\n\n_উইথড্র প্রক্রিয়া শুরু করতে নিচের *Binance* অপশনটি নির্বাচন করুন:_`,
+      `🟡 *${toStylishTitle("Select Payment Method")}*\n━━━━━━━━━━━━━━━━━━━━\n🔢 *Count:* *${availCount}*\n💰 *Wallet Balance:* *${formatAmount(balance)}*\n\n_উইথড্র প্রক্রিয়া শুরু করতে নিচের *Binance* অপশনটি নির্বাচন করুন:_`,
       {
         reply_markup: {
           inline_keyboard: [
@@ -2799,11 +3048,9 @@ bot.on("callback_query", async (query) => {
     );
     return bot.answerCallbackQuery(query.id);
   } else if (data === "wd_method_binance") {
-    const [availCount, rate] = await Promise.all([
-      getSyncedWithdrawableCount(clickerChatId),
-      getUserWorkRate(),
-    ]);
-    const balance = availCount * rate;
+    const summary = await getUserWalletSummary(clickerChatId);
+    const availCount = summary.availCount;
+    const balance = summary.walletBalance;
 
     if (availCount <= 0 || balance <= 0) {
       return bot.answerCallbackQuery(query.id, {
@@ -2828,6 +3075,12 @@ bot.on("callback_query", async (query) => {
       return bot.answerCallbackQuery(query.id);
 
     const timeInfo = getDhakaTimeInfo();
+    const userState = await getUserState(wdRecord.chat_id);
+    const remainingWallet = Math.max(
+      0,
+      Number(userState?.wallet_balance || 0) - Number(wdRecord.amount || 0),
+    );
+
     await Promise.all([
       supabase
         .from("withdrawals")
@@ -2837,6 +3090,7 @@ bot.on("callback_query", async (query) => {
         step: "VERIFIED",
         success_count: 0,
         withdrawable_count: 0,
+        wallet_balance: remainingWallet,
         last_payment_status: "Withdraw Completed",
       }),
     ]);
@@ -2873,6 +3127,8 @@ bot.on("callback_query", async (query) => {
       Number(wdRecord.count_used || 0);
     const restoredSuccessCount =
       Number(userState?.success_count || 0) + Number(wdRecord.count_used || 0);
+    const restoredWallet =
+      Number(userState?.wallet_balance || 0) + Number(wdRecord.amount || 0);
 
     await Promise.all([
       supabase
@@ -2887,6 +3143,7 @@ bot.on("callback_query", async (query) => {
         step: "VERIFIED",
         success_count: restoredSuccessCount,
         withdrawable_count: restoredCount,
+        wallet_balance: restoredWallet,
         last_payment_status: "Withdraw Declined",
       }),
     ]);
@@ -2894,7 +3151,7 @@ bot.on("callback_query", async (query) => {
     bot
       .sendMessage(
         wdRecord.chat_id,
-        `❌ *${toStylishTitle("Withdraw Declined")}*\n━━━━━━━━━━━━━━━━━━━━\nআপনার উইথড্র অনুরোধটি অনুমোদন করা যায়নি এবং সংশ্লিষ্ট কাউন্টটি পুনরায় আপনার অ্যাকাউন্টে যুক্ত করা হয়েছে।\n\n🔢 *Count:* *${wdRecord.count_used}*\n💰 *Amount:* *${formatAmount(wdRecord.amount)}*\n🕒 *Time:* _${timeInfo.fullDateTime}_`,
+        `❌ *${toStylishTitle("Withdraw Declined")}*\n━━━━━━━━━━━━━━━━━━━━\nআপনার উইথড্র অনুরোধটি অনুমোদন করা যায়নি এবং সংশ্লিষ্ট কাউন্ট ও ব্যালেন্স পুনরায় আপনার ওয়ালেটে যুক্ত করা হয়েছে।\n\n🔢 *Count:* *${wdRecord.count_used}*\n💰 *Amount:* *${formatAmount(wdRecord.amount)}*\n🕒 *Time:* _${timeInfo.fullDateTime}_`,
         { parse_mode: "Markdown", ...getKeyboardForChat(wdRecord.chat_id) },
       )
       .catch(() => {});
@@ -3136,14 +3393,14 @@ bot.on("message", async (msg) => {
       );
     }
 
-    const [availCount, pending26hInfo, rate, holdHours] = await Promise.all([
-      getSyncedWithdrawableCount(chatId, currentState),
+    const [walletSummary, pending26hInfo, holdHours] = await Promise.all([
+      getUserWalletSummary(chatId, currentState),
       getPending26hInfo(chatId),
-      getUserWorkRate(),
       getHoldHours(),
     ]);
 
-    const balance = availCount * rate;
+    const availCount = walletSummary.availCount;
+    const balance = walletSummary.walletBalance;
     const lastPaymentText =
       currentState.last_payment_status || "No payment yet";
 
@@ -3153,8 +3410,7 @@ bot.on("message", async (msg) => {
         `━━━━━━━━━━━━━━━━━━━━\n` +
         `• *Available Count:* *${availCount}*\n` +
         `• *${formatNumberValue(holdHours)}h Pending Count:* *${pending26hInfo.count}* (*${pending26hInfo.remainingText}*)\n` +
-        `• *Per Count Rate:* *${formatAmount(rate)}*\n` +
-        `• *Balance:* *${formatAmount(balance)}*\n\n` +
+        `• *Wallet Balance:* *${formatAmount(balance)}*\n\n` +
         `📌 *Last Payment:* _${lastPaymentText}_`,
       {
         reply_markup: {
@@ -3179,11 +3435,9 @@ bot.on("message", async (msg) => {
       );
     }
 
-    const [availCount, rate] = await Promise.all([
-      getSyncedWithdrawableCount(chatId, currentState),
-      getUserWorkRate(),
-    ]);
-    const totalAmount = availCount * rate;
+    const walletSummary = await getUserWalletSummary(chatId, currentState);
+    const availCount = walletSummary.availCount;
+    const totalAmount = walletSummary.walletBalance;
 
     if (availCount <= 0 || totalAmount <= 0) {
       await upsertUserState(chatId, { step: "VERIFIED" });
@@ -3200,15 +3454,10 @@ bot.on("message", async (msg) => {
       : "Not set";
     const displayName = currentState.full_name || tgName;
 
-    const { data: unlinkedSuccessReports } = await supabase
-      .from("user_reports")
-      .select("id, report_date, created_at")
-      .eq("chat_id", chatId)
-      .eq("status", "DIGIT_SUCCESS")
-      .is("withdrawal_id", null);
+    const unlinkedSuccessReports = walletSummary.unlinkedReports || [];
 
     const datesSet = new Set();
-    for (const r of unlinkedSuccessReports || []) {
+    for (const r of unlinkedSuccessReports) {
       datesSet.add(resolveRowDateAndMonth(r).dateKey);
     }
     const reportDatesStr =
@@ -3224,7 +3473,8 @@ bot.on("message", async (msg) => {
           payment_method: "Binance",
           binance_id: binanceId,
           count_used: availCount,
-          rate_used: rate,
+          rate_used:
+            availCount > 0 ? Number((totalAmount / availCount).toFixed(4)) : 0,
           amount: totalAmount,
           report_dates: reportDatesStr,
           status: "PENDING",
@@ -3239,7 +3489,7 @@ bot.on("message", async (msg) => {
       return sendInstant(chatId, "❌ উইথড্র অনুরোধটি জমা দেওয়া যায়নি।", kb);
     }
 
-    if (unlinkedSuccessReports && unlinkedSuccessReports.length > 0) {
+    if (unlinkedSuccessReports.length > 0) {
       await supabase
         .from("user_reports")
         .update({ withdrawal_id: createdWd.id })
@@ -3252,6 +3502,7 @@ bot.on("message", async (msg) => {
     await upsertUserState(chatId, {
       step: "VERIFIED",
       withdrawable_count: 0,
+      wallet_balance: 0,
       last_payment_status: "Withdraw Pending",
     });
 
@@ -3296,15 +3547,17 @@ bot.on("message", async (msg) => {
       : "Not set";
     const displayName = currentState.full_name || tgName;
 
-    const [holdHours, pending26hInfo, successRes] = await Promise.all([
-      getHoldHours(),
-      getPending26hInfo(chatId),
-      supabase
-        .from("user_reports")
-        .select("report_date, report_month, created_at")
-        .eq("chat_id", chatId)
-        .eq("status", "DIGIT_SUCCESS"),
-    ]);
+    const [holdHours, pending26hInfo, walletSummary, successRes] =
+      await Promise.all([
+        getHoldHours(),
+        getPending26hInfo(chatId),
+        getUserWalletSummary(chatId, currentState),
+        supabase
+          .from("user_reports")
+          .select("report_date, report_month, created_at")
+          .eq("chat_id", chatId)
+          .eq("status", "DIGIT_SUCCESS"),
+      ]);
 
     let todaySuccessCount = 0;
     let monthlySuccessCount = 0;
@@ -3326,6 +3579,7 @@ bot.on("message", async (msg) => {
         `• *Today Success:* *${todaySuccessCount}*\n` +
         `• *Monthly Success:* *${monthlySuccessCount}*\n` +
         `• *Active Success:* *${Number(currentState.success_count || 0)}*\n` +
+        `• *Wallet Balance:* *${formatAmount(walletSummary.walletBalance)}*\n` +
         `• *${formatNumberValue(holdHours)}h Pending:* *${pending26hInfo.count}*\n` +
         `• *Estimated Time:* *${pending26hInfo.remainingText}*`,
       kb,
