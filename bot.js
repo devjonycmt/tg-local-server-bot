@@ -632,7 +632,70 @@ async function setUserWorkRate(rateValue) {
   }
   return true;
 }
+let cachedWithdrawEnabled = null;
+let lastWithdrawFetchMs = 0;
 
+async function getWithdrawSystemEnabled(forceFresh = false) {
+  const now = Date.now();
+  if (
+    !forceFresh &&
+    cachedWithdrawEnabled !== null &&
+    now - lastWithdrawFetchMs < 10000
+  ) {
+    return cachedWithdrawEnabled;
+  }
+
+  const { data, error } = await supabase
+    .from("bot_settings")
+    .select("*")
+    .eq("id", "default")
+    .single();
+
+  lastWithdrawFetchMs = now;
+
+  if (error && error.code !== "PGRST116") {
+    return cachedWithdrawEnabled ?? true;
+  }
+
+  if (typeof data?.withdraw_enabled === "boolean") {
+    cachedWithdrawEnabled = data.withdraw_enabled;
+    return cachedWithdrawEnabled;
+  }
+
+  return cachedWithdrawEnabled ?? true;
+}
+
+async function setWithdrawSystemEnabled(enabled) {
+  const cleanVal = Boolean(enabled);
+  cachedWithdrawEnabled = cleanVal;
+  lastWithdrawFetchMs = Date.now();
+
+  const { error } = await supabase.from("bot_settings").upsert(
+    {
+      id: "default",
+      withdraw_enabled: cleanVal,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: "id" },
+  );
+
+  if (error && error.code !== "PGRST204") {
+    console.error("Withdraw System Toggle Error:", error);
+    return false;
+  }
+  return true;
+}
+
+function sendWithdrawClosedNotice(chatId) {
+  return sendInstant(
+    chatId,
+    `🔒 *${toStylishTitle("Withdraw Closed")}*\n` +
+      `━━━━━━━━━━━━━━━━━━━━\n` +
+      `বর্তমানে *Withdraw System* বন্ধ রয়েছে।\n` +
+      `_অ্যাডমিন উইথড্র চালু করলে আপনি উইথড্র করতে পারবেন।_`,
+    getKeyboardForChat(chatId),
+  );
+}
 async function upsertUserState(chatId, data) {
   const existing = await getUserState(chatId);
 
