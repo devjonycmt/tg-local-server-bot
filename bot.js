@@ -2085,19 +2085,13 @@ async function setUserBlockStatus(targetUserId, shouldBlock) {
 }
 
 async function sendAdminDashboardMenu(chatId) {
-  const [
-    currentRate,
-    currentHoldHours,
-    withdrawEnabled,
-    pendingRes,
-    countries,
-  ] = await Promise.all([
-    getUserWorkRate(),
-    getHoldHours(),
-    getWithdrawSystemEnabled(),
-    supabase.from("withdrawals").select("id, amount").eq("status", "PENDING"),
-    getAllCountries(true),
-  ]);
+  const [currentHoldHours, withdrawEnabled, pendingRes, countries] =
+    await Promise.all([
+      getHoldHours(),
+      getWithdrawSystemEnabled(),
+      supabase.from("withdrawals").select("id, amount").eq("status", "PENDING"),
+      getAllCountries(true),
+    ]);
 
   const pendingRows = pendingRes.data || [];
   const pendingCount = pendingRows.length;
@@ -2114,7 +2108,6 @@ async function sendAdminDashboardMenu(chatId) {
     chatId,
     `📊 *${toStylishTitle("Admin Dashboard")}*\n` +
       `━━━━━━━━━━━━━━━━━━━━\n` +
-      `• *Account Rate:* *${formatAmount(currentRate)}* / count\n` +
       `• *Success Hold Time:* *${formatNumberValue(currentHoldHours)}* hours\n` +
       `• *Withdraw System:* *${withdrawEnabled ? "🟢 ON" : "🔴 OFF"}*\n` +
       `• *Countries:* *${countries.length}* (Capacity: *${totalCap}*)\n` +
@@ -2127,10 +2120,7 @@ async function sendAdminDashboardMenu(chatId) {
             { text: "🌍 Capacity", callback_data: "cap_manage_list" },
             { text: "➕ Add Country", callback_data: "cap_add_prompt" },
           ],
-          [
-            { text: "💰 Account Rate", callback_data: "adm_set_rate" },
-            { text: "⏱️ Hold Hours", callback_data: "adm_set_hold_hours" },
-          ],
+          [{ text: "⏱️ Hold Hours", callback_data: "adm_set_hold_hours" }],
           [
             {
               text: withdrawEnabled
@@ -2368,8 +2358,7 @@ bot.onText(/\/start/, async (msg) => {
   }
 
   if (Number(chatId) === Number(ADMIN_ID)) {
-    const [currentRate, currentHoldHours, todayCounts] = await Promise.all([
-      getUserWorkRate(),
+    const [currentHoldHours, todayCounts] = await Promise.all([
       getHoldHours(),
       getTodayAdminReportCounts(),
     ]);
@@ -2385,7 +2374,7 @@ bot.onText(/\/start/, async (msg) => {
       `👑 *${toStylishTitle("Welcome Admin")}*, *${existingUser?.full_name || tgName}*\n` +
         `━━━━━━━━━━━━━━━━━━━━\n` +
         `🟢 *Status:* *System Active*\n` +
-        `💰 *Account Rate:* *${formatAmount(currentRate)}*  ·  ⏱️ *Hold:* *${formatNumberValue(currentHoldHours)}h*\n` +
+        `⏱️ *Hold:* *${formatNumberValue(currentHoldHours)}h*\n` +
         `━━━━━━━━━━━━━━━━━━━━\n` +
         `📊 *${toStylishTitle("Today Report Counts")}*\n` +
         `• *⏳ Pending:* *${todayCounts.pending}*\n` +
