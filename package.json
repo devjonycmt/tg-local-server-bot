@@ -4,7 +4,7 @@
   "description": "Telegram bot for NEXA TG SELL with Supabase",
   "main": "bot.js",
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.0.0"
   },
   "scripts": {
     "start": "node bot.js"
