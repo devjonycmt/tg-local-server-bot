@@ -383,7 +383,7 @@ function parseRateNewSpamCapacity(rawInput) {
     return {
       ok: false,
       error:
-        "❌ Space দিয়ে *Rate*, *New Rate*, *Spam Rate* এবং *Capacity* লিখুন।\n\nউদাহরণ:\n`0.23 0.25 0.15 1200`",
+        "❌ Space দিয়ে *Free*, *New*, *Spam* এবং *Capacity* লিখুন।\n\nউদাহরণ:\n`0.23 0.25 0.15 1200`",
     };
   }
 
@@ -423,7 +423,7 @@ function formatCountryLine(c) {
   const nr = formatAmount(c.new_rate);
   const sr = formatAmount(c.spam_rate);
   const cap = Number(c.total_capacity) || 0;
-  return `${flag} *${c.country_name}*\n   • Rate: *${r}* | New Rate: *${nr}* | Spam Rate: *${sr}* | Capacity: *${cap}*`;
+  return `${flag} *${c.country_name}*\n   • Free: *${r}* | New: *${nr}* | Spam: *${sr}* | Capacity: *${cap}*`;
 }
 
 async function getAllCountries(onlyActive = false) {
@@ -2189,11 +2189,11 @@ bot.on("callback_query", async (query) => {
       `✏️ *${toStylishTitle(`${c.flag || "🌍"} ${c.country_name}`)}*\n` +
         `━━━━━━━━━━━━━━━━━━━━\n` +
         `বর্তমান:\n` +
-        `• Rate: *${formatAmount(c.rate)}*\n` +
-        `• New Rate: *${formatAmount(c.new_rate)}*\n` +
-        `• Spam Rate: *${formatAmount(c.spam_rate)}*\n` +
+        `• Free: *${formatAmount(c.rate)}*\n` +
+        `• New: *${formatAmount(c.new_rate)}*\n` +
+        `• Spam: *${formatAmount(c.spam_rate)}*\n` +
         `• Capacity: *${c.total_capacity}*\n\n` +
-        `Space দিয়ে *Rate*, *New Rate*, *Spam Rate* ও *Capacity* লিখুন:\n` +
+        `Space দিয়ে *Free*, *New*, *Spam* ও *Capacity* লিখুন:\n` +
         `\`0.23 0.25 0.15 1200\``,
       kb,
     );
