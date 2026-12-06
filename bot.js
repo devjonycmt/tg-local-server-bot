@@ -2452,6 +2452,8 @@ bot.on("callback_query", async (query) => {
       active_report_id: countryId,
     });
 
+    const exampleLine = `${formatNumberValue(c.rate)} ${formatNumberValue(c.new_rate)} ${formatNumberValue(c.spam_rate)} ${Number(c.total_capacity) || 0}`;
+
     await sendInstant(
       ADMIN_ID,
       `✏️ *${toStylishTitle(`${c.flag || "🌍"} ${c.country_name}`)}*\n` +
@@ -2460,9 +2462,9 @@ bot.on("callback_query", async (query) => {
         `• Free: *${formatAmount(c.rate)}*\n` +
         `• New: *${formatAmount(c.new_rate)}*\n` +
         `• Spam: *${formatAmount(c.spam_rate)}*\n` +
-        `• Capacity: *${c.total_capacity}*\n\n` +
+        `• Capacity: *${Number(c.total_capacity) || 0}*\n\n` +
         `Space দিয়ে *Free*, *New*, *Spam* ও *Capacity* লিখুন:\n` +
-        `\`0.23 0.25 0.15 1200\``,
+        `\`${exampleLine}\``,
       kb,
     );
     return bot.answerCallbackQuery(query.id);
