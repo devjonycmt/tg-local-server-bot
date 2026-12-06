@@ -134,7 +134,7 @@ async function sendInstant(chatId, text, options = {}) {
   });
 }
 
-// Submit Report বাটন বাদ দিয়ে কীবোর্ড লেআউট
+// Submit Report বাটন ছাড়া কীবোর্ড লেআউট
 const mainKeyboard = {
   reply_markup: {
     keyboard: [
@@ -662,12 +662,11 @@ async function createUserReport(chatId, fullName, reportNumber) {
   return data;
 }
 
-// সরাসরি নম্বর জমা দেওয়ার হেল্পার
+// সরাসরি মেসেজে নম্বর পাঠালে সেটি রিপোর্ট হিসেবে গ্রহণ করে
 async function handleDirectReportSubmission(
   chatId,
   cleanNumber,
   reporterName,
-  currentState,
   kb,
 ) {
   const savedReport = await createUserReport(chatId, reporterName, cleanNumber);
@@ -3098,13 +3097,7 @@ bot.on("message", async (msg) => {
     const reporterName = currentState.full_name || tgName;
 
     if (isValidNumberInput(text)) {
-      await handleDirectReportSubmission(
-        chatId,
-        text.trim(),
-        reporterName,
-        currentState,
-        kb,
-      );
+      await handleDirectReportSubmission(chatId, text.trim(), reporterName, kb);
     } else {
       await sendInstant(
         chatId,
