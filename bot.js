@@ -988,13 +988,49 @@ async function createUserReport(
   return data;
 }
 
-// সরাসরি মেসেজে নম্বর পাঠালে Country + Capacity চেক করে রিপোর্ট গ্রহণ করে
+// সরাসরি মেসেজে নম্বর পাঠালে Duplicate Check + Country + Capacity চেক করে রিপোর্ট গ্রহণ করে
 async function handleDirectReportSubmission(
   chatId,
   cleanNumber,
   reporterName,
   kb,
 ) {
+  const inputDigits = normalizePhoneDigits(cleanNumber);
+
+  // আগে থেকেই একই নম্বর জমা দেওয়া আছে কি না চেক
+  const { data: existingReports, error: dupErr } = await supabase
+    .from("user_reports")
+    .select("id, report_number, status")
+    .neq("status", "NUMBER_REJECTED");
+
+  if (dupErr) {
+    console.error("Duplicate Number Check Error:", dupErr);
+    return sendInstant(
+      chatId,
+      "❌ নম্বরটি যাচাই করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।",
+      kb,
+    );
+  }
+
+  const isDuplicate = (existingReports || []).some((r) => {
+    const existingDigits = normalizePhoneDigits(r.report_number || "");
+    return (
+      (inputDigits && existingDigits && existingDigits === inputDigits) ||
+      String(r.report_number || "").trim() === cleanNumber
+    );
+  });
+
+  if (isDuplicate) {
+    return sendInstant(
+      chatId,
+      `⚠️ *${toStylishTitle("Duplicate Number")}*\n` +
+        `━━━━━━━━━━━━━━━━━━━━\n` +
+        `📱 *Number:* \`${cleanNumber}\`\n` +
+        `_এই নম্বরটি ইতিমধ্যে জমা দেওয়া হয়েছে। একই নম্বর বারবার পাঠানো যাবে না।_`,
+      kb,
+    );
+  }
+
   const [countries, fallbackRate] = await Promise.all([
     getAllCountries(true),
     getUserWorkRate(),
