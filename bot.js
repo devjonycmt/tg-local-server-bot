@@ -1069,10 +1069,9 @@ async function handleDirectReportSubmission(
       `✅ *${toStylishTitle("Number Submitted")}*\n` +
         `━━━━━━━━━━━━━━━━━━━━\n` +
         `📱 *Number:* \`${cleanNumber}\`\n` +
-        `🌍 *Country:* ${matchedCountry.flag || "🌍"} *${matchedCountry.country_name}*\n` +
-        `💵 *Rate:* *${formatAmount(assignedRate)}*\n` +
-        `📦 *Left Capacity:* *${nextCap}*\n\n` +
-        `_আপনার নম্বরটি জমা হয়েছে। ${formatNumberValue(await getHoldHours())} ঘণ্টা পর সফল হলে ওয়ালেটে ডলার যুক্ত হবে।_`,
+        `🌍 *Country:* ${matchedCountry.flag || "🌍"} *${matchedCountry.country_name}*\n\n` +
+        `⏳ *Waiting for OTP...*\n` +
+        `_OTP আসলে আপনাকে জানানো হবে, তখন OTP পাঠাবেন।_`,
       kb,
     ),
   ]);
