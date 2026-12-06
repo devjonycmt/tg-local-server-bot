@@ -2932,21 +2932,49 @@ bot.on("message", async (msg) => {
       return sendInstant(ADMIN_ID, parsed.error, kb);
     }
 
-    const { error } = await supabase.from("country_capacities").upsert(
-      {
-        flag: parsed.flag,
-        country_name: parsed.country_name,
-        is_active: true,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: "country_name" },
-    );
+    const { data: existingCountry, error: findErr } = await supabase
+      .from("country_capacities")
+      .select("id")
+      .eq("country_name", parsed.country_name)
+      .maybeSingle();
+
+    let saveError = findErr;
+
+    if (!saveError && existingCountry?.id) {
+      const { error: updErr } = await supabase
+        .from("country_capacities")
+        .update({
+          flag: parsed.flag,
+          is_active: true,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", existingCountry.id);
+      saveError = updErr;
+    } else if (!saveError) {
+      const { error: insErr } = await supabase
+        .from("country_capacities")
+        .insert([
+          {
+            flag: parsed.flag,
+            country_name: parsed.country_name,
+            price: 0,
+            total_capacity: 0,
+            is_active: true,
+            updated_at: new Date().toISOString(),
+          },
+        ]);
+      saveError = insErr;
+    }
 
     await upsertUserState(ADMIN_ID, { step: "VERIFIED" });
 
-    if (error) {
-      console.error("Country Add Error:", error);
-      return sendInstant(ADMIN_ID, "❌ দেশ যুক্ত করা যায়নি।", kb);
+    if (saveError) {
+      console.error("Country Add Error:", saveError);
+      return sendInstant(
+        ADMIN_ID,
+        `❌ দেশ যুক্ত করা যায়নি: \`${saveError.message || "DB Error"}\``,
+        kb,
+      );
     }
 
     await sendInstant(
