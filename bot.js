@@ -372,7 +372,7 @@ function parseFlagAndCountry(rawInput) {
   };
 }
 
-// Space দিয়ে Rate, New Rate, Spam Rate ও Capacity নেয়
+// Space দিয়ে Free, New, Spam ও Capacity নেয়
 // উদাহরণ: "0.23 0.25 0.15 1200"
 function parseRateNewSpamCapacity(rawInput) {
   const parts = String(rawInput || "")
@@ -384,7 +384,7 @@ function parseRateNewSpamCapacity(rawInput) {
     return {
       ok: false,
       error:
-        "❌ Space দিয়ে *Rate*, *New Rate*, *Spam Rate* এবং *Capacity* লিখুন।\n\nউদাহরণ:\n`0.23 0.25 0.15 1200`",
+        "❌ Space দিয়ে *Free*, *New*, *Spam* এবং *Capacity* লিখুন।\n\nউদাহরণ:\n`0.23 0.25 0.15 1200`",
     };
   }
 
@@ -424,7 +424,7 @@ function formatCountryLine(c) {
   const nr = formatAmount(c.new_rate);
   const sr = formatAmount(c.spam_rate);
   const cap = Number(c.total_capacity) || 0;
-  return `${flag} *${c.country_name}*\n   • Rate: *${r}* | New Rate: *${nr}* | Spam Rate: *${sr}* | Capacity: *${cap}*`;
+  return `${flag} *${c.country_name}*\n   • Free: *${r}* | New: *${nr}* | Spam: *${sr}* | Capacity: *${cap}*`;
 }
 
 async function getAllCountries(onlyActive = false) {
@@ -445,7 +445,7 @@ async function getAllCountries(onlyActive = false) {
   return data || [];
 }
 
-// /capacity চাপলে সব দেশের Rate, New Rate, Spam Rate ও Capacity দেখাবে
+// /capacity চাপলে সব দেশের Free, New, Spam ও Capacity দেখাবে
 async function sendCountryCapacityOverview(chatId) {
   const countries = await getAllCountries(true);
 
@@ -495,7 +495,7 @@ async function sendCountryButtonsList(adminChatId) {
 
   return sendInstant(
     adminChatId,
-    `🌍 *${toStylishTitle("Select Country")}*\n━━━━━━━━━━━━━━━━━━━━\n_Rate, New Rate, Spam Rate ও Capacity সেট করতে দেশের নামে চাপুন:_`,
+    `🌍 *${toStylishTitle("Select Country")}*\n━━━━━━━━━━━━━━━━━━━━\n_Free, New, Spam ও Capacity সেট করতে দেশের নামে চাপুন:_`,
     {
       reply_markup: { inline_keyboard: buttons },
     },
@@ -2190,11 +2190,11 @@ bot.on("callback_query", async (query) => {
       `✏️ *${toStylishTitle(`${c.flag || "🌍"} ${c.country_name}`)}*\n` +
         `━━━━━━━━━━━━━━━━━━━━\n` +
         `বর্তমান:\n` +
-        `• Rate: *${formatAmount(c.rate)}*\n` +
-        `• New Rate: *${formatAmount(c.new_rate)}*\n` +
-        `• Spam Rate: *${formatAmount(c.spam_rate)}*\n` +
+        `• Free: *${formatAmount(c.rate)}*\n` +
+        `• New: *${formatAmount(c.new_rate)}*\n` +
+        `• Spam: *${formatAmount(c.spam_rate)}*\n` +
         `• Capacity: *${c.total_capacity}*\n\n` +
-        `Space দিয়ে *Rate*, *New Rate*, *Spam Rate* ও *Capacity* লিখুন:\n` +
+        `Space দিয়ে *Free*, *New*, *Spam* ও *Capacity* লিখুন:\n` +
         `\`0.23 0.25 0.15 1200\``,
       kb,
     );
@@ -3008,13 +3008,13 @@ bot.on("message", async (msg) => {
 
     await sendInstant(
       ADMIN_ID,
-      `✅ *${toStylishTitle("Country Added")}*\n━━━━━━━━━━━━━━━━━━━━\n${parsed.flag} *${parsed.country_name}*\n\nএখন *🌍 Capacity* চেপে দেশের নামে চাপ দিয়ে Rate, New Rate, Spam Rate ও Capacity দিন।`,
+      `✅ *${toStylishTitle("Country Added")}*\n━━━━━━━━━━━━━━━━━━━━\n${parsed.flag} *${parsed.country_name}*\n\nএখন *🌍 Capacity* চেপে দেশের নামে চাপ দিয়ে Free, New, Spam ও Capacity দিন।`,
       kb,
     );
     return sendCountryButtonsList(ADMIN_ID);
   }
 
-  // Set Rate, New Rate, Spam Rate & Capacity: space দিয়ে (যেমন: 0.23 0.25 0.15 1200)
+  // Set Free, New, Spam & Capacity: space দিয়ে (যেমন: 0.23 0.25 0.15 1200)
   if (
     Number(chatId) === Number(ADMIN_ID) &&
     currentState &&
