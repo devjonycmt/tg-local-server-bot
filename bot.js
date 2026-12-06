@@ -632,6 +632,7 @@ async function setUserWorkRate(rateValue) {
   }
   return true;
 }
+
 let cachedWithdrawEnabled = null;
 let lastWithdrawFetchMs = 0;
 
@@ -696,6 +697,7 @@ function sendWithdrawClosedNotice(chatId) {
     getKeyboardForChat(chatId),
   );
 }
+
 async function upsertUserState(chatId, data) {
   const existing = await getUserState(chatId);
 
@@ -2083,13 +2085,19 @@ async function setUserBlockStatus(targetUserId, shouldBlock) {
 }
 
 async function sendAdminDashboardMenu(chatId) {
-  const [currentRate, currentHoldHours, pendingRes, countries] =
-    await Promise.all([
-      getUserWorkRate(),
-      getHoldHours(),
-      supabase.from("withdrawals").select("id, amount").eq("status", "PENDING"),
-      getAllCountries(true),
-    ]);
+  const [
+    currentRate,
+    currentHoldHours,
+    withdrawEnabled,
+    pendingRes,
+    countries,
+  ] = await Promise.all([
+    getUserWorkRate(),
+    getHoldHours(),
+    getWithdrawSystemEnabled(),
+    supabase.from("withdrawals").select("id, amount").eq("status", "PENDING"),
+    getAllCountries(true),
+  ]);
 
   const pendingRows = pendingRes.data || [];
   const pendingCount = pendingRows.length;
@@ -2108,6 +2116,7 @@ async function sendAdminDashboardMenu(chatId) {
       `━━━━━━━━━━━━━━━━━━━━\n` +
       `• *Account Rate:* *${formatAmount(currentRate)}* / count\n` +
       `• *Success Hold Time:* *${formatNumberValue(currentHoldHours)}* hours\n` +
+      `• *Withdraw System:* *${withdrawEnabled ? "🟢 ON" : "🔴 OFF"}*\n` +
       `• *Countries:* *${countries.length}* (Capacity: *${totalCap}*)\n` +
       `• *Pending Withdraws:* *${pendingCount}* (*${formatAmount(pendingTotalAmount)}*)\n\n` +
       `_প্রয়োজনীয় অপশনটি নির্বাচন করুন:_`,
@@ -2121,6 +2130,14 @@ async function sendAdminDashboardMenu(chatId) {
           [
             { text: "💰 Account Rate", callback_data: "adm_set_rate" },
             { text: "⏱️ Hold Hours", callback_data: "adm_set_hold_hours" },
+          ],
+          [
+            {
+              text: withdrawEnabled
+                ? "🔒 Turn Withdraw OFF"
+                : "🔓 Turn Withdraw ON",
+              callback_data: "adm_toggle_withdraw",
+            },
           ],
           [
             {
@@ -2536,6 +2553,18 @@ bot.on("callback_query", async (query) => {
   if (data === "wd_history") {
     await sendUserWithdrawHistory(clickerChatId);
     return bot.answerCallbackQuery(query.id);
+  } else if (data === "adm_toggle_withdraw") {
+    if (Number(clickerChatId) !== Number(ADMIN_ID))
+      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
+    const currentStatus = await getWithdrawSystemEnabled(true);
+    const nextStatus = !currentStatus;
+    await setWithdrawSystemEnabled(nextStatus);
+    await sendAdminDashboardMenu(ADMIN_ID);
+    return bot.answerCallbackQuery(query.id, {
+      text: nextStatus
+        ? "Withdraw System ON করা হয়েছে"
+        : "Withdraw System OFF করা হয়েছে",
+    });
   } else if (data === "adm_set_rate") {
     if (Number(clickerChatId) !== Number(ADMIN_ID))
       return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
@@ -3124,6 +3153,15 @@ bot.on("callback_query", async (query) => {
       return bot.answerCallbackQuery(query.id);
     }
   } else if (data === "wd_start") {
+    const isOpen = await getWithdrawSystemEnabled();
+    if (!isOpen) {
+      await bot.answerCallbackQuery(query.id, {
+        text: "বর্তমানে Withdraw বন্ধ রয়েছে।",
+        show_alert: true,
+      });
+      return sendWithdrawClosedNotice(clickerChatId);
+    }
+
     const summary = await getUserWalletSummary(clickerChatId);
     const availCount = summary.availCount;
     const balance = summary.walletBalance;
@@ -3148,6 +3186,15 @@ bot.on("callback_query", async (query) => {
     );
     return bot.answerCallbackQuery(query.id);
   } else if (data === "wd_method_binance") {
+    const isOpen = await getWithdrawSystemEnabled();
+    if (!isOpen) {
+      await bot.answerCallbackQuery(query.id, {
+        text: "বর্তমানে Withdraw বন্ধ রয়েছে।",
+        show_alert: true,
+      });
+      return sendWithdrawClosedNotice(clickerChatId);
+    }
+
     const summary = await getUserWalletSummary(clickerChatId);
     const availCount = summary.availCount;
     const balance = summary.walletBalance;
@@ -3493,6 +3540,11 @@ bot.on("message", async (msg) => {
       );
     }
 
+    const isOpen = await getWithdrawSystemEnabled();
+    if (!isOpen) {
+      return sendWithdrawClosedNotice(chatId);
+    }
+
     const [walletSummary, pending26hInfo, holdHours] = await Promise.all([
       getUserWalletSummary(chatId, currentState),
       getPending26hInfo(chatId),
@@ -3526,6 +3578,12 @@ bot.on("message", async (msg) => {
   }
 
   if (currentState && currentState.step === "AWAITING_BINANCE_ID") {
+    const isOpen = await getWithdrawSystemEnabled();
+    if (!isOpen) {
+      await upsertUserState(chatId, { step: "VERIFIED" });
+      return sendWithdrawClosedNotice(chatId);
+    }
+
     const binanceId = text.trim();
     if (!binanceId || binanceId.length < 2) {
       return sendInstant(
