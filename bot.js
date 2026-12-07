@@ -42,6 +42,13 @@ process.on("uncaughtException", (err) => {
   console.error("Uncaught Exception:", err);
 });
 
+function stripInvalidSurrogates(str) {
+  return String(str ?? "").replace(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:[^\uD800-\uDBFF]|^)[\uDC00-\uDFFF]/g,
+    "",
+  );
+}
+
 // UI Helper: সুন্দর Unicode Sans-Bold হেডিং ফরম্যাটার
 function toStylishTitle(str) {
   const map = {
@@ -108,7 +115,7 @@ function toStylishTitle(str) {
     8: "𝟴",
     9: "𝟵",
   };
-  return String(str)
+  return stripInvalidSurrogates(str)
     .split("")
     .map((ch) => map[ch] || ch)
     .join("");
@@ -128,6 +135,15 @@ function highlightSuccessBox(label = "SUCCESS") {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function sanitizeButtonText(val, maxLen = 40) {
+  const cleaned = stripInvalidSurrogates(val)
+    .replace(/[\r\n\t]+/g, " ")
+    .trim();
+  const sliced =
+    cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1)}…` : cleaned;
+  return stripInvalidSurrogates(sliced) || "Button";
 }
 
 function escapeMarkdownText(val) {
@@ -420,7 +436,6 @@ function detectCountryFromNumber(phoneInput, countries = []) {
     { code: "971", names: ["uae", "dubai"] },
   ];
 
-  // প্রথমে DB-তে থাকা দেশের নাম বা কোডের সাথে মেলানোর চেষ্টা
   for (const c of countries) {
     const lowerName = String(c.country_name || "")
       .trim()
@@ -436,7 +451,6 @@ function detectCountryFromNumber(phoneInput, countries = []) {
     }
   }
 
-  // DB-তে নাম না মিললেও কোড অনুযায়ী খুঁজে দেখা
   for (const item of knownCodes) {
     if (digits.startsWith(item.code)) {
       const matchedDbCountry = countries.find((c) => {
@@ -470,7 +484,6 @@ function getCountryRateForReport(country, fallbackRate = 0) {
   return Number(fallbackRate) || 0;
 }
 
-// শুধু Flag ও Country Name আলাদা করে নেয় (যেমন: "🇨🇳 China")
 function parseFlagAndCountry(rawInput) {
   const trimmed = String(rawInput || "").trim();
   if (!trimmed) {
@@ -500,8 +513,6 @@ function parseFlagAndCountry(rawInput) {
   };
 }
 
-// Space দিয়ে Free, New, Spam ও Capacity নেয়
-// উদাহরণ: "0.23 0.25 0.15 1200"
 function parseRateNewSpamCapacity(rawInput) {
   const parts = String(rawInput || "")
     .trim()
@@ -573,7 +584,6 @@ async function getAllCountries(onlyActive = false) {
   return data || [];
 }
 
-// /capacity চাপলে সব দেশের Free, New, Spam ও Capacity দেখাবে
 async function sendCountryCapacityOverview(chatId) {
   const countries = await getAllCountries(true);
 
@@ -593,7 +603,6 @@ async function sendCountryCapacityOverview(chatId) {
   return sendInstant(chatId, textOut.trim(), getKeyboardForChat(chatId));
 }
 
-// Dashboard থেকে "🌍 Capacity" চাপলে দেশের নামের বাটন দেখাবে
 async function sendCountryButtonsList(adminChatId) {
   const countries = await getAllCountries(false);
 
@@ -615,7 +624,9 @@ async function sendCountryButtonsList(adminChatId) {
   for (const c of countries) {
     buttons.push([
       {
-        text: `${c.flag || "🌍"} ${c.country_name} (${formatAmount(c.rate)} | ${formatAmount(c.new_rate)} | ${formatAmount(c.spam_rate)} | ${c.total_capacity})`,
+        text: sanitizeButtonText(
+          `${c.flag || "🌍"} ${c.country_name} (${formatAmount(c.rate)} | ${formatAmount(c.new_rate)} | ${formatAmount(c.spam_rate)} | ${c.total_capacity})`,
+        ),
         callback_data: `cap_pick_${c.id}`,
       },
     ]);
@@ -865,7 +876,6 @@ async function getTodayAdminReportCounts() {
   return { pending, success, frozen };
 }
 
-// অটোমেটিক সাকসেস বন্ধ: ৪৮ ঘণ্টার মধ্যে/পরে অ্যাডমিন নিজে চেক করে Manual Success করবেন
 async function processMatured26hReports() {
   return;
 }
@@ -902,7 +912,6 @@ async function getPending26hInfo(chatId) {
   };
 }
 
-// অ্যাডমিন ম্যানুয়ালি চেক করে পেন্ডিং (48h) রিপোর্টকে Final Success করে ওয়ালেটে ডলার যোগ করবে
 async function manuallyApprovePendingReport(reportId) {
   const report = await getReportById(reportId);
   if (!report) {
@@ -948,7 +957,6 @@ async function manuallyApprovePendingReport(reportId) {
   const nextSuccessCount = Number(userState?.success_count || 0) + 1;
   const nextWithdrawableCount = Number(userState?.withdrawable_count || 0) + 1;
   const currentNewBalance = Number(userState?.new_balance || 0);
-  // যে পরিমাণ New Balance আছে তা থেকে deduct হবে (যদি new_balance না থাকে তবে earnedRate)
   const transferAmount =
     currentNewBalance > 0
       ? Number(Math.min(currentNewBalance, earnedRate).toFixed(4))
@@ -991,7 +999,6 @@ async function manuallyApprovePendingReport(reportId) {
   };
 }
 
-// একটি ইউজারের সব (বা নির্বাচিত কয়েকটি) Pending রিপোর্ট একসাথে Final Success করে
 async function manuallyApproveUserBatch(targetUserId, limitCount = null) {
   const uid = Number(targetUserId);
   if (!uid || isNaN(uid)) {
@@ -1088,21 +1095,13 @@ async function manuallyApproveUserBatch(targetUserId, limitCount = null) {
 
   await sendInstant(
     uid,
-    `✅ *${toStylishTitle("Batch Wallet Dollar Added")}*
-` +
-      `━━━━━━━━━━━━━━━━━━━━
-` +
-      `• *Approved Numbers:* *+${approvedCount}* (${previewNums}${moreSuffix})
-` +
-      `• *Total Added to Wallet:* *+${formatAmount(totalTransferred)}*
-` +
-      `• *Remaining New Balance:* *${formatAmount(runningNewBalance)}*
-` +
-      `• *Wallet Balance:* *${formatAmount(runningWalletBalance)}*
-` +
-      `• *Remaining Pending:* *${remainingPending.count}*
-
-` +
+    `✅ *${toStylishTitle("Batch Wallet Dollar Added")}*\n` +
+      `━━━━━━━━━━━━━━━━━━━━\n` +
+      `• *Approved Numbers:* *+${approvedCount}* (${previewNums}${moreSuffix})\n` +
+      `• *Total Added to Wallet:* *+${formatAmount(totalTransferred)}*\n` +
+      `• *Remaining New Balance:* *${formatAmount(runningNewBalance)}*\n` +
+      `• *Wallet Balance:* *${formatAmount(runningWalletBalance)}*\n` +
+      `• *Remaining Pending:* *${remainingPending.count}*\n\n` +
       `রিপোর্ট চেকের পর New Balance থেকে *${formatAmount(totalTransferred)}* কেটে Wallet Balance-এ যুক্ত হয়েছে।`,
     getKeyboardForChat(uid),
   ).catch(() => {});
@@ -1119,7 +1118,6 @@ async function manuallyApproveUserBatch(targetUserId, limitCount = null) {
   };
 }
 
-// ইউজারের প্রকৃত Wallet Balance ও Withdrawable Count হিসাব করে (country rate অনুযায়ী)
 async function getUserWalletSummary(chatId, currentUserState = null) {
   await processMatured26hReports(chatId, true);
 
@@ -1233,7 +1231,6 @@ async function createUserReport(
   return data;
 }
 
-// সরাসরি মেসেজে নম্বর পাঠালে Duplicate Check + Country + Capacity চেক করে রিপোর্ট গ্রহণ করে
 async function handleDirectReportSubmission(
   chatId,
   cleanNumber,
@@ -1242,7 +1239,6 @@ async function handleDirectReportSubmission(
 ) {
   const inputDigits = normalizePhoneDigits(cleanNumber);
 
-  // আগে থেকেই একই নম্বর জমা দেওয়া আছে কি না চেক
   const { data: existingReports, error: dupErr } = await supabase
     .from("user_reports")
     .select("id, report_number, status")
@@ -1309,7 +1305,6 @@ async function handleDirectReportSubmission(
     );
   }
 
-  // Capacity 1 কমানো হচ্ছে
   const nextCap = Math.max(0, currentCap - 1);
   const { error: capErr } = await supabase
     .from("country_capacities")
@@ -1408,7 +1403,6 @@ async function getWithdrawalById(withdrawalId) {
   return data;
 }
 
-// ইউজারের নিজের Pending, Success ও Rejected সব Withdraw History দেখায়
 async function sendUserWithdrawHistory(chatId) {
   const { data: rows, error } = await supabase
     .from("withdrawals")
@@ -1550,7 +1544,6 @@ async function sendPendingNumbersList(adminChatId, searchQuery = null) {
     ]);
   }
 
-  // ইউজার অনুযায়ী Pending নম্বর গ্রুপ করা হচ্ছে যাতে এক ক্লিকেই একাধিক/সব Success দেওয়া যায়
   const groupedByUser = new Map();
   for (const row of pendingRows) {
     const uid = Number(row.chat_id);
@@ -1566,7 +1559,7 @@ async function sendPendingNumbersList(adminChatId, searchQuery = null) {
 
   let globalIdx = 0;
   for (const grp of groupedByUser.values()) {
-    const safeName = escapeMarkdownText(grp.name);
+    const safeName = escapeMarkdownText(stripInvalidSurrogates(grp.name));
     outText += `\n👤 *${safeName}* (\`${grp.uid}\`) · Pending: *${grp.rows.length}*\n`;
 
     for (const row of grp.rows) {
@@ -1574,8 +1567,12 @@ async function sendPendingNumbersList(adminChatId, searchQuery = null) {
       const remStr = formatRemainingDuration(
         getHoldExpiryMs(row, currentHoldHours) - nowMs,
       );
-      const safeNum = escapeMarkdownText(row.report_number || "N/A");
-      const safeDigit = escapeMarkdownText(row.digit_code || "-");
+      const safeNum = escapeMarkdownText(
+        stripInvalidSurrogates(row.report_number || "N/A"),
+      );
+      const safeDigit = escapeMarkdownText(
+        stripInvalidSurrogates(row.digit_code || "-"),
+      );
       const stBadge =
         row.status === "PENDING_26H"
           ? ""
@@ -1586,25 +1583,28 @@ async function sendPendingNumbersList(adminChatId, searchQuery = null) {
     const userBatchBtns = [];
     if (grp.rows.length >= 5) {
       userBatchBtns.push({
-        text: `⚡ +5 Success (${String(grp.name).slice(0, 12)})`,
+        text: sanitizeButtonText(
+          `+5 Success (${stripInvalidSurrogates(grp.name).slice(0, 10)})`,
+        ),
         callback_data: `batch_ok_${grp.uid}_5`,
       });
     }
     userBatchBtns.push({
-      text: `⚡ All ${grp.rows.length} Success (${grp.uid})`,
+      text: sanitizeButtonText(`All ${grp.rows.length} Success (${grp.uid})`),
       callback_data: `batch_ok_${grp.uid}_0`,
     });
     inlineRows.push(userBatchBtns);
   }
 
-  // সিঙ্গেল নম্বর Frozen বা Individual Success দরকার হলে নিচে সংক্ষিপ্ত বাটন
   const singleActionRows = pendingRows.slice(0, 12).map((row) => [
     {
-      text: `✅ #${row.id} (${row.report_number || "N/A"})`,
+      text: sanitizeButtonText(
+        `#${row.id} (${stripInvalidSurrogates(row.report_number || "N/A")})`,
+      ),
       callback_data: `manual_ok_${row.id}_${row.chat_id}`,
     },
     {
-      text: `🧊 Frozen #${row.id}`,
+      text: sanitizeButtonText(`Frozen #${row.id}`),
       callback_data: `ask_freeze_${row.id}_${row.chat_id}`,
     },
   ]);
@@ -1614,6 +1614,7 @@ async function sendPendingNumbersList(adminChatId, searchQuery = null) {
     outText = `${outText.slice(0, 3750).trim()}\n\n_...তালিকা দীর্ঘ হওয়ায় প্রথম অংশ প্রদর্শিত হয়েছে। নির্দিষ্ট নম্বর খুঁজে পেতে 🔍 Search Number ব্যবহার করুন।_`;
   }
 
+  outText = stripInvalidSurrogates(outText);
   const replyMarkupObj = { inline_keyboard: inlineRows.slice(0, 45) };
   try {
     return await sendInstant(adminChatId, outText.trim(), {
@@ -1902,11 +1903,13 @@ function formatGoodAndBadReports(
       if (isAdminView) {
         freezeButtons.push([
           {
-            text: `✅ Success #${pRow.id} (${pRow.report_number || "N/A"})`,
+            text: sanitizeButtonText(
+              `✅ Success #${pRow.id} (${pRow.report_number || "N/A"})`,
+            ),
             callback_data: `manual_ok_${pRow.id}_${pRow.chat_id}`,
           },
           {
-            text: `🧊 Frozen #${pRow.id}`,
+            text: sanitizeButtonText(`🧊 Frozen #${pRow.id}`),
             callback_data: `ask_freeze_${pRow.id}_${pRow.chat_id}`,
           },
         ]);
@@ -2147,7 +2150,7 @@ async function sendAllVerifiedUsersList(adminChatId) {
 
     viewKeyboardRows.push([
       {
-        text: `👁️ View ${nameDisplay} (${u.chat_id})`,
+        text: sanitizeButtonText(`👁️ View ${nameDisplay} (${u.chat_id})`),
         callback_data: `usr_view_${u.chat_id}`,
       },
     ]);
@@ -2776,7 +2779,6 @@ bot.on("callback_query", async (query) => {
     return sendBlockedWarning(clickerChatId);
   }
 
-  // Country & Capacity Callbacks
   if (data === "cap_manage_list") {
     if (Number(clickerChatId) !== Number(ADMIN_ID))
       return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
@@ -3797,7 +3799,6 @@ bot.on("message", async (msg) => {
 
   if (!text) return;
 
-  // Add Country: শুধু Flag ও Country Name (যেমন: 🇨🇳 China)
   if (
     Number(chatId) === Number(ADMIN_ID) &&
     currentState &&
@@ -3863,7 +3864,6 @@ bot.on("message", async (msg) => {
     return sendCountryButtonsList(ADMIN_ID);
   }
 
-  // Set Free, New, Spam & Capacity: space দিয়ে (যেমন: 0.23 0.25 0.15 1200)
   if (
     Number(chatId) === Number(ADMIN_ID) &&
     currentState &&
@@ -4262,7 +4262,6 @@ bot.on("message", async (msg) => {
     );
   }
 
-  // ইউজার ডিজিট/OTP পাঠালে
   if (currentState && currentState.step === "AWAITING_SECRET_DIGIT") {
     let targetNumber = currentState.active_report_number || "N/A";
     const reportId = currentState.active_report_id;
@@ -4324,7 +4323,6 @@ bot.on("message", async (msg) => {
     return;
   }
 
-  // ভেরিফাইড ইউজার সরাসরি মেসেজে নম্বর পাঠালে সেটি রিপোর্ট হিসেবে গ্রহণ করবে
   if (currentState && currentState.step === "VERIFIED") {
     const reporterName = currentState.full_name || tgName;
 
@@ -4340,7 +4338,6 @@ bot.on("message", async (msg) => {
     return;
   }
 
-  // ভেরিফাইড না হয়ে থাকলে
   if (!currentState || currentState.step === "PENDING_VERIFY") {
     await sendInstant(
       chatId,
@@ -4348,7 +4345,5 @@ bot.on("message", async (msg) => {
     );
   }
 });
-
-// Automatic success disabled — admin approves manually after checking
 
 console.log("Bot is running in Fast Mode...");
