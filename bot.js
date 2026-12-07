@@ -1101,21 +1101,13 @@ async function manuallyApproveUserBatch(targetUserId, limitCount = null) {
 
   await sendInstant(
     uid,
-    `✅ *${toStylishTitle("Batch Wallet Dollar Added")}*
-` +
-      `━━━━━━━━━━━━━━━━━━━━
-` +
-      `• *Approved Numbers:* *+${approvedCount}* (${previewNums}${moreSuffix})
-` +
-      `• *Total Added to Wallet:* *+${formatAmount(totalTransferred)}*
-` +
-      `• *Remaining New Balance:* *${formatAmount(runningNewBalance)}*
-` +
-      `• *Wallet Balance:* *${formatAmount(runningWalletBalance)}*
-` +
-      `• *Remaining Pending:* *${remainingPending.count}*
-
-` +
+    `✅ *${toStylishTitle("Batch Wallet Dollar Added")}*\n` +
+      `━━━━━━━━━━━━━━━━━━━━\n` +
+      `• *Approved Numbers:* *+${approvedCount}* (${previewNums}${moreSuffix})\n` +
+      `• *Total Added to Wallet:* *+${formatAmount(totalTransferred)}*\n` +
+      `• *Remaining New Balance:* *${formatAmount(runningNewBalance)}*\n` +
+      `• *Wallet Balance:* *${formatAmount(runningWalletBalance)}*\n` +
+      `• *Remaining Pending:* *${remainingPending.count}*\n\n` +
       `রিপোর্ট চেকের পর New Balance থেকে *${formatAmount(totalTransferred)}* কেটে Wallet Balance-এ যুক্ত হয়েছে।`,
     getKeyboardForChat(uid),
   ).catch(() => {});
@@ -1662,13 +1654,8 @@ async function sendPendingNumbersList(adminChatId, searchQuery = null) {
     return sendInstant(
       adminChatId,
       cleanQuery
-        ? `🔍 *${toStylishTitle("Pending Search Result")}*
-━━━━━━━━━━━━━━━━━━━━
-📱 *Query:* \`${cleanQuery}\`
-_এই নম্বরের সাথে মিলে যাওয়া কোনো Pending অ্যাকাউন্ট পাওয়া যায়নি।_`
-        : `⏳ *${toStylishTitle("All Pending Numbers")}*
-━━━━━━━━━━━━━━━━━━━━
-_বর্তমানে কোনো Pending নম্বর নেই।_`,
+        ? `🔍 *${toStylishTitle("Pending Search Result")}*\n━━━━━━━━━━━━━━━━━━━━\n📱 *Query:* \`${cleanQuery}\`\n_এই নম্বরের সাথে মিলে যাওয়া কোনো Pending অ্যাকাউন্ট পাওয়া যায়নি।_`
+        : `⏳ *${toStylishTitle("All Pending Numbers")}*\n━━━━━━━━━━━━━━━━━━━━\n_বর্তমানে কোনো Pending নম্বর নেই।_`,
       {
         reply_markup: {
           inline_keyboard: [
@@ -1694,10 +1681,7 @@ _বর্তমানে কোনো Pending নম্বর নেই।_`,
     : `All Pending Numbers (${pendingRows.length})`;
 
   let outText =
-    `⏳ *${toStylishTitle(titleText)}*
-` +
-    `━━━━━━━━━━━━━━━━━━━━
-`;
+    `⏳ *${toStylishTitle(titleText)}*\n` + `━━━━━━━━━━━━━━━━━━━━\n`;
 
   const inlineRows = [
     [
@@ -1730,16 +1714,13 @@ _বর্তমানে কোনো Pending নম্বর নেই।_`,
   let globalIdx = 0;
   for (const grp of groupedByUser.values()) {
     const safeName = escapeMarkdownText(grp.name);
-    outText += `
-👤 *${safeName}* (\`${grp.uid}\`) · Pending: *${grp.rows.length}*
-`;
+    outText += `\n👤 *${safeName}* (\`${grp.uid}\`) · Pending: *${grp.rows.length}*\n`;
 
     for (const row of grp.rows) {
       globalIdx += 1;
       const safeNum = escapeMarkdownText(row.report_number || "N/A");
       const safeDigit = escapeMarkdownText(row.digit_code || "-");
-      outText += `  ${globalIdx}. 📱 \`${safeNum}\` · 🔢 \`${safeDigit}\`
-`;
+      outText += `  ${globalIdx}. 📱 \`${safeNum}\` · 🔢 \`${safeDigit}\`\n`;
     }
 
     const userBatchBtns = [];
@@ -1771,9 +1752,7 @@ _বর্তমানে কোনো Pending নম্বর নেই।_`,
   inlineRows.push(...singleActionRows);
 
   if (outText.length > 3800) {
-    outText = `${outText.slice(0, 3750).trim()}
-
-_...তালিকা দীর্ঘ হওয়ায় প্রথম অংশ প্রদর্শিত হয়েছে। নির্দিষ্ট নম্বর খুঁজে পেতে 🔍 Search Number ব্যবহার করুন।_`;
+    outText = `${outText.slice(0, 3750).trim()}\n\n_...তালিকা দীর্ঘ হওয়ায় প্রথম অংশ প্রদর্শিত হয়েছে। নির্দিষ্ট নম্বর খুঁজে পেতে 🔍 Search Number ব্যবহার করুন।_`;
   }
 
   const replyMarkupObj = { inline_keyboard: inlineRows.slice(0, 45) };
@@ -2485,6 +2464,106 @@ async function setUserBlockStatus(targetUserId, shouldBlock) {
   }
 }
 
+async function getAdminBalanceAccountingSummary(
+  fallbackRate = 0,
+  countries = [],
+) {
+  const [reportsRes, withdrawsRes, usersRes] = await Promise.all([
+    supabase
+      .from("user_reports")
+      .select("id, chat_id, status, rate_earned, country_id, report_number"),
+    supabase.from("withdrawals").select("id, amount, status"),
+    supabase
+      .from("name_verifications")
+      .select("chat_id, wallet_balance, new_balance"),
+  ]);
+
+  const reports = reportsRes.error ? [] : reportsRes.data || [];
+  const withdraws = withdrawsRes.error ? [] : withdrawsRes.data || [];
+  const users = usersRes.error ? [] : usersRes.data || [];
+
+  const getRowAmount = (r) => {
+    if (Number(r.rate_earned) > 0) return Number(r.rate_earned);
+    const matchedCountry =
+      countries.find((c) => Number(c.id) === Number(r.country_id)) ||
+      detectCountryFromNumber(r.report_number, countries).country;
+    return getCountryRateForReport(matchedCountry, fallbackRate);
+  };
+
+  let approvedBalance = 0;
+  let approvedCount = 0;
+  let pendingBalance = 0;
+  let pendingCount = 0;
+
+  for (const r of reports) {
+    if (r.status === "DIGIT_SUCCESS") {
+      approvedCount += 1;
+      approvedBalance = Number((approvedBalance + getRowAmount(r)).toFixed(4));
+    } else if (r.status === "PENDING_26H") {
+      pendingCount += 1;
+      pendingBalance = Number((pendingBalance + getRowAmount(r)).toFixed(4));
+    }
+  }
+
+  let usersWalletTotal = 0;
+  let usersNewBalTotal = 0;
+  for (const u of users) {
+    if (Number(u.chat_id) === Number(ADMIN_ID)) continue;
+    usersWalletTotal = Number(
+      (usersWalletTotal + (Number(u.wallet_balance) || 0)).toFixed(4),
+    );
+    usersNewBalTotal = Number(
+      (usersNewBalTotal + (Number(u.new_balance) || 0)).toFixed(4),
+    );
+  }
+
+  let withdrawPendingBalance = 0;
+  let withdrawPendingCount = 0;
+  let withdrawSuccessBalance = 0;
+  let withdrawSuccessCount = 0;
+
+  for (const w of withdraws) {
+    const amt = Number(w.amount) || 0;
+    if (w.status === "PENDING") {
+      withdrawPendingCount += 1;
+      withdrawPendingBalance = Number(
+        (withdrawPendingBalance + amt).toFixed(4),
+      );
+    } else if (w.status === "SUCCESS") {
+      withdrawSuccessCount += 1;
+      withdrawSuccessBalance = Number(
+        (withdrawSuccessBalance + amt).toFixed(4),
+      );
+    }
+  }
+
+  const effectiveApprovedBalance = Math.max(
+    approvedBalance,
+    Number(
+      (
+        withdrawSuccessBalance +
+        withdrawPendingBalance +
+        usersWalletTotal
+      ).toFixed(4),
+    ),
+  );
+
+  const effectivePendingBalance = Number(
+    (pendingBalance + usersNewBalTotal).toFixed(4),
+  );
+
+  return {
+    approvedBalance: effectiveApprovedBalance,
+    approvedCount,
+    pendingBalance: effectivePendingBalance,
+    pendingCount,
+    withdrawPendingBalance,
+    withdrawPendingCount,
+    withdrawSuccessBalance,
+    withdrawSuccessCount,
+  };
+}
+
 async function sendAdminDashboardMenu(chatId) {
   const [
     currentHoldHours,
@@ -2492,13 +2571,20 @@ async function sendAdminDashboardMenu(chatId) {
     withdrawEnabled,
     pendingRes,
     countries,
+    fallbackRate,
   ] = await Promise.all([
     getHoldHours(),
     getVerifySeconds(),
     getWithdrawSystemEnabled(),
     supabase.from("withdrawals").select("id, amount").eq("status", "PENDING"),
     getAllCountries(true),
+    getUserWorkRate(),
   ]);
+
+  const accounting = await getAdminBalanceAccountingSummary(
+    fallbackRate,
+    countries,
+  );
 
   const pendingRows = pendingRes.data || [];
   const pendingCount = pendingRows.length;
@@ -2514,6 +2600,12 @@ async function sendAdminDashboardMenu(chatId) {
   return sendInstant(
     chatId,
     `📊 *${toStylishTitle("Admin Dashboard")}*\n` +
+      `━━━━━━━━━━━━━━━━━━━━\n` +
+      `💰 *${toStylishTitle("Balance Accounting")}*\n` +
+      `• *Total Approved Balance:* *${formatAmount(accounting.approvedBalance)}* (*${accounting.approvedCount}* nos)\n` +
+      `• *Pending Balance:* *${formatAmount(accounting.pendingBalance)}* (*${accounting.pendingCount}* nos)\n` +
+      `• *Withdraw Pending Balance:* *${formatAmount(accounting.withdrawPendingBalance)}* (*${accounting.withdrawPendingCount}* req)\n` +
+      `• *Withdraw Success Balance:* *${formatAmount(accounting.withdrawSuccessBalance)}* (*${accounting.withdrawSuccessCount}* req)\n` +
       `━━━━━━━━━━━━━━━━━━━━\n` +
       `• *Verify Wait Time:* *${currentVerifySec}s*\n` +
       `• *Full Report Window:* *${formatNumberValue(currentHoldHours)}* hours\n` +
