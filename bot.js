@@ -943,13 +943,19 @@ async function manuallyApprovePendingReport(reportId) {
   const uid = Number(report.chat_id);
   const nextSuccessCount = Number(userState?.success_count || 0) + 1;
   const nextWithdrawableCount = Number(userState?.withdrawable_count || 0) + 1;
-  const nextWalletBalance = Number(userState?.wallet_balance || 0) + earnedRate;
+  const nextWalletBalance = Number(
+    (Number(userState?.wallet_balance || 0) + earnedRate).toFixed(4),
+  );
+  const nextNewBalance = Number(
+    Math.max(0, Number(userState?.new_balance || 0) - earnedRate).toFixed(4),
+  );
 
   await upsertUserState(uid, {
     step: "VERIFIED",
     success_count: nextSuccessCount,
     withdrawable_count: nextWithdrawableCount,
     wallet_balance: nextWalletBalance,
+    new_balance: nextNewBalance,
   });
 
   const remainingPending = await getPending26hInfo(uid);
@@ -3141,6 +3147,27 @@ bot.on("callback_query", async (query) => {
         });
 
         await bot
+          .sendMessage(
+            targetUserId,
+            `╭────────────────────╮\n` +
+              `  💳 *${toStylishTitle("New Balance Added")}*\n` +
+              `╰────────────────────╯\n` +
+              `📱 *Number:* \`${numberVal}\`\n` +
+              `━━━━━━━━━━━━━━━━━━━━\n` +
+              `📊 *Status:* *New Register*\n` +
+              `💰 *Price:* *${formatAmount(displayPrice)}*\n` +
+              `💳 *New Balance:* *${formatAmount(updatedNewBalance)}*\n` +
+              `━━━━━━━━━━━━━━━━━━━━\n` +
+              `_আপনার New Balance-এ *${formatAmount(displayPrice)}* যুক্ত হয়েছে; পরবর্তী সফল নম্বরেও এটি যোগ হতে থাকবে।_`,
+            {
+              parse_mode: "Markdown",
+              reply_to_message_id: sentUserMsg.message_id,
+              ...getKeyboardForChat(targetUserId),
+            },
+          )
+          .catch(() => {});
+
+        await bot
           .editMessageReplyMarkup(
             {
               inline_keyboard: [
@@ -3162,15 +3189,15 @@ bot.on("callback_query", async (query) => {
         await bot
           .sendMessage(
             targetUserId,
-            `╭──────────────────────╮\n` +
+            `╭────────────────────╮\n` +
               `  ✅ *${toStylishTitle("Verified Successfully")}*\n` +
-              `╰──────────────────────╯\n` +
+              `╰────────────────────╯\n` +
               `📱 *Number:* \`${numberVal}\`\n` +
-              `━━━━━━━━━━━━━━━━━━━━━━\n` +
+              `━━━━━━━━━━━━━━━━━━━━\n` +
               `📊 *Status:* *New Register*\n` +
               `💰 *Price:* *${formatAmount(displayPrice)}*\n` +
               `💳 *New Balance:* *${formatAmount(updatedNewBalance)}*\n` +
-              `━━━━━━━━━━━━━━━━━━━━━━\n` +
+              `━━━━━━━━━━━━━━━━━━━━\n` +
               `_৪৮ ঘণ্টা রিপোর্ট চেকের পর চূড়ান্ত ব্যালেন্স ওয়ালেটে যুক্ত হবে।_`,
             {
               parse_mode: "Markdown",
@@ -3957,6 +3984,7 @@ bot.on("message", async (msg) => {
         `• *Today Success:* *${todaySuccessCount}*\n` +
         `• *Monthly Success:* *${monthlySuccessCount}*\n` +
         `• *Active Success:* *${Number(currentState.success_count || 0)}*\n` +
+        `• *New Balance:* *${formatAmount(Number(currentState.new_balance || 0))}*\n` +
         `• *Wallet Balance:* *${formatAmount(walletSummary.walletBalance)}*\n` +
         `• *${formatNumberValue(holdHours)}h Pending:* *${pending26hInfo.count}*\n` +
         `• *Estimated Time:* *${pending26hInfo.remainingText}*`,
