@@ -1118,6 +1118,145 @@ async function manuallyApproveUserBatch(targetUserId, limitCount = null) {
   };
 }
 
+async function manuallyApproveAllRemainingPending() {
+  const { data: allPending, error } = await supabase
+    .from("user_reports")
+    .select("*")
+    .eq("status", "PENDING_26H")
+    .order("id", { ascending: true });
+
+  if (error || !allPending || allPending.length === 0) {
+    return {
+      ok: false,
+      message: "সাকসেস করার মতো কোনো Pending নম্বর বাকি নেই।",
+    };
+  }
+
+  const byUser = new Map();
+  for (const row of allPending) {
+    const uid = Number(row.chat_id);
+    if (!byUser.has(uid)) byUser.set(uid, []);
+    byUser.get(uid).push(row);
+  }
+
+  const [fallbackRate, countries] = await Promise.all([
+    getUserWorkRate(),
+    getAllCountries(false),
+  ]);
+
+  const maturedTime = getDhakaTimeInfo();
+  let totalApproved = 0;
+  let totalWalletAdded = 0;
+  const userSummaries = [];
+
+  for (const [uid, rows] of byUser.entries()) {
+    const initialState = await getUserState(uid);
+    let runningNewBalance = Number(initialState?.new_balance || 0);
+    let runningWalletBalance = Number(initialState?.wallet_balance || 0);
+    let runningSuccessCount = Number(initialState?.success_count || 0);
+    let runningWithdrawableCount = Number(
+      initialState?.withdrawable_count || 0,
+    );
+    let userAdded = 0;
+    const approvedList = [];
+
+    for (const row of rows) {
+      const matchedCountry =
+        countries.find((c) => Number(c.id) === Number(row.country_id)) ||
+        detectCountryFromNumber(row.report_number, countries).country;
+
+      const earnedRate =
+        Number(row.rate_earned) > 0
+          ? Number(row.rate_earned)
+          : getCountryRateForReport(matchedCountry, fallbackRate);
+
+      const transferAmount =
+        runningNewBalance > 0
+          ? Number(Math.min(runningNewBalance, earnedRate).toFixed(4))
+          : Number(earnedRate.toFixed(4));
+
+      runningNewBalance = Number(
+        Math.max(0, runningNewBalance - transferAmount).toFixed(4),
+      );
+      runningWalletBalance = Number(
+        (runningWalletBalance + transferAmount).toFixed(4),
+      );
+      runningSuccessCount += 1;
+      runningWithdrawableCount += 1;
+      userAdded = Number((userAdded + transferAmount).toFixed(4));
+      totalApproved += 1;
+      totalWalletAdded = Number((totalWalletAdded + transferAmount).toFixed(4));
+      approvedList.push({
+        number: row.report_number || "N/A",
+        digit: row.digit_code || "-",
+        amount: transferAmount,
+      });
+
+      await updateReportById(row.id, {
+        status: "DIGIT_SUCCESS",
+        country_id: matchedCountry?.id || row.country_id || null,
+        country_name: matchedCountry?.country_name || row.country_name || null,
+        rate_earned: earnedRate,
+        report_date: row.report_date || maturedTime.reportDate,
+        report_month: row.report_month || maturedTime.reportMonth,
+        created_at_dhaka: row.created_at_dhaka || maturedTime.fullDateTime,
+      });
+    }
+
+    await upsertUserState(uid, {
+      step: "VERIFIED",
+      success_count: runningSuccessCount,
+      withdrawable_count: runningWithdrawableCount,
+      wallet_balance: runningWalletBalance,
+      new_balance: runningNewBalance,
+    });
+
+    const userName =
+      initialState?.full_name || rows[0]?.full_name || `User ${uid}`;
+    const reportLines = approvedList
+      .slice(0, 20)
+      .map(
+        (item, i) =>
+          `  ${i + 1}. 📱 \`${escapeMarkdownText(item.number)}\` · 🔢 \`${escapeMarkdownText(item.digit)}\` · *+${formatAmount(item.amount)}*`,
+      )
+      .join("\n");
+    const moreText =
+      approvedList.length > 20
+        ? `\n  _...এবং আরও ${approvedList.length - 20}টি নম্বর_`
+        : "";
+
+    await sendInstant(
+      uid,
+      `🔔 *${toStylishTitle("Report Approved & Wallet Credited")}*\n` +
+        `━━━━━━━━━━━━━━━━━━━━\n` +
+        `হ্যালো *${escapeMarkdownText(userName)}*, আপনার পেন্ডিং রিপোর্টগুলো সফলভাবে অনুমোদিত হয়েছে:\n\n` +
+        `${reportLines}${moreText}\n\n` +
+        `━━━━━━━━━━━━━━━━━━━━\n` +
+        `• *Approved Count:* *+${approvedList.length}*\n` +
+        `• *Added to Wallet:* *+${formatAmount(userAdded)}*\n` +
+        `• *Remaining New Balance:* *${formatAmount(runningNewBalance)}*\n` +
+        `• *Wallet Balance:* *${formatAmount(runningWalletBalance)}*\n` +
+        `🕒 _${maturedTime.fullDateTime}_`,
+      getKeyboardForChat(uid),
+    ).catch(() => {});
+
+    userSummaries.push({
+      uid,
+      userName,
+      count: approvedList.length,
+      added: userAdded,
+    });
+  }
+
+  return {
+    ok: true,
+    totalApproved,
+    totalWalletAdded,
+    userCount: byUser.size,
+    userSummaries,
+  };
+}
+
 async function getUserWalletSummary(chatId, currentUserState = null) {
   await processMatured26hReports(chatId, true);
 
@@ -1510,7 +1649,12 @@ async function sendPendingNumbersList(adminChatId, searchQuery = null) {
       {
         reply_markup: {
           inline_keyboard: [
-            [{ text: "🔍 Search Number", callback_data: "search_pending_num" }],
+            [
+              {
+                text: "🔍 Search Frozen Num",
+                callback_data: "search_pending_num",
+              },
+            ],
             ...(cleanQuery
               ? [
                   [
@@ -1536,7 +1680,13 @@ async function sendPendingNumbersList(adminChatId, searchQuery = null) {
     `⏳ *${toStylishTitle(titleText)}*\n` + `━━━━━━━━━━━━━━━━━━━━\n`;
 
   const inlineRows = [
-    [{ text: "🔍 Search Number", callback_data: "search_pending_num" }],
+    [
+      { text: "🔍 Search Frozen Num", callback_data: "search_pending_num" },
+      {
+        text: "⚡ Success All Remaining",
+        callback_data: "batch_ok_all_remaining",
+      },
+    ],
   ];
   if (cleanQuery) {
     inlineRows.push([
@@ -1611,7 +1761,7 @@ async function sendPendingNumbersList(adminChatId, searchQuery = null) {
   inlineRows.push(...singleActionRows);
 
   if (outText.length > 3800) {
-    outText = `${outText.slice(0, 3750).trim()}\n\n_...তালিকা দীর্ঘ হওয়ায় প্রথম অংশ প্রদর্শিত হয়েছে। নির্দিষ্ট নম্বর খুঁজে পেতে 🔍 Search Number ব্যবহার করুন।_`;
+    outText = `${outText.slice(0, 3750).trim()}\n\n_...তালিকা দীর্ঘ হওয়ায় প্রথম অংশ প্রদর্শিত হয়েছে। নির্দিষ্ট নম্বর খুঁজে পেতে 🔍 Search Frozen Num ব্যবহার করুন।_`;
   }
 
   outText = stripInvalidSurrogates(outText);
@@ -2863,6 +3013,47 @@ bot.on("callback_query", async (query) => {
       return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
     await promptVerifySecondsInput(ADMIN_ID);
     return bot.answerCallbackQuery(query.id);
+  } else if (data === "batch_ok_all_remaining") {
+    if (Number(clickerChatId) !== Number(ADMIN_ID))
+      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
+
+    const res = await manuallyApproveAllRemainingPending();
+    if (!res.ok) {
+      return bot.answerCallbackQuery(query.id, {
+        text: res.message,
+        show_alert: true,
+      });
+    }
+
+    const timeInfo = getDhakaTimeInfo();
+    const breakdownLines = res.userSummaries
+      .slice(0, 15)
+      .map(
+        (u, idx) =>
+          `${idx + 1}. *${escapeMarkdownText(u.userName)}* (\`${u.uid}\`) · *+${u.count}* · *+${formatAmount(u.added)}*`,
+      )
+      .join("\n");
+
+    const doneMsg =
+      `⚡ *${toStylishTitle("All Remaining Success Completed")}*\n` +
+      `━━━━━━━━━━━━━━━━━━━━\n` +
+      `• *Total Users Notified:* *${res.userCount}*\n` +
+      `• *Total Approved:* *+${res.totalApproved}* numbers\n` +
+      `• *Total Wallet Credited:* *+${formatAmount(res.totalWalletAdded)}*\n` +
+      `🕒 *Time:* _${timeInfo.fullDateTime}_\n\n` +
+      `${breakdownLines}`;
+
+    await bot
+      .editMessageText(doneMsg, {
+        chat_id: ADMIN_ID,
+        message_id: query.message.message_id,
+        parse_mode: "Markdown",
+      })
+      .catch(() => sendInstant(ADMIN_ID, doneMsg, kb));
+
+    return bot.answerCallbackQuery(query.id, {
+      text: `${res.totalApproved}টি নম্বর Success ও ইউজারদের রিপোর্ট পাঠানো হয়েছে`,
+    });
   } else if (data.startsWith("batch_ok_")) {
     if (Number(clickerChatId) !== Number(ADMIN_ID))
       return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
@@ -3046,9 +3237,9 @@ bot.on("callback_query", async (query) => {
     await upsertUserState(ADMIN_ID, { step: "ADMIN_AWAITING_PENDING_SEARCH" });
     await sendInstant(
       ADMIN_ID,
-      `🔍 *${toStylishTitle("Search Pending Number")}*\n` +
+      `🔍 *${toStylishTitle("Search Frozen Number")}*\n` +
         `━━━━━━━━━━━━━━━━━━━━\n` +
-        `যে নম্বরটি খুঁজতে চান তা লিখে পাঠান (পুরো নম্বর বা শেষের কয়েকটি ডিজিট দিলেও হবে):`,
+        `যে নম্বরটি ফ্রোজেন করতে খুঁজতে চান তা লিখে পাঠান (পুরো নম্বর বা শেষের কয়েকটি ডিজিট দিলেও হবে):`,
       kb,
     );
     return bot.answerCallbackQuery(query.id);
