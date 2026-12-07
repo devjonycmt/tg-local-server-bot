@@ -130,6 +130,10 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function escapeMarkdownText(val) {
+  return String(val ?? "").replace(/([_*`\[])/g, "\\$1");
+}
+
 async function sendInstant(chatId, text, options = {}) {
   return bot.sendMessage(chatId, text, {
     parse_mode: "Markdown",
@@ -1476,7 +1480,7 @@ async function sendPendingNumbersList(adminChatId, searchQuery = null) {
     supabase
       .from("user_reports")
       .select("*")
-      .eq("status", "PENDING_26H")
+      .in("status", ["PENDING_26H", "PENDING", "DIGIT_RECEIVED"])
       .order("id", { ascending: false }),
   ]);
 
@@ -1562,20 +1566,27 @@ async function sendPendingNumbersList(adminChatId, searchQuery = null) {
 
   let globalIdx = 0;
   for (const grp of groupedByUser.values()) {
-    outText += `\n👤 *${grp.name}* (\`${grp.uid}\`) · Pending: *${grp.rows.length}*\n`;
+    const safeName = escapeMarkdownText(grp.name);
+    outText += `\n👤 *${safeName}* (\`${grp.uid}\`) · Pending: *${grp.rows.length}*\n`;
 
     for (const row of grp.rows) {
       globalIdx += 1;
       const remStr = formatRemainingDuration(
         getHoldExpiryMs(row, currentHoldHours) - nowMs,
       );
-      outText += `  ${globalIdx}. 📱 \`${row.report_number || "N/A"}\` · 🔢 \`${row.digit_code || "-"}\` · 🕒 *${remStr}*\n`;
+      const safeNum = escapeMarkdownText(row.report_number || "N/A");
+      const safeDigit = escapeMarkdownText(row.digit_code || "-");
+      const stBadge =
+        row.status === "PENDING_26H"
+          ? ""
+          : ` · _${escapeMarkdownText(row.status)}_`;
+      outText += `  ${globalIdx}. 📱 \`${safeNum}\` · 🔢 \`${safeDigit}\` · 🕒 *${remStr}*${stBadge}\n`;
     }
 
     const userBatchBtns = [];
     if (grp.rows.length >= 5) {
       userBatchBtns.push({
-        text: `⚡ +5 Success (${grp.name.slice(0, 12)})`,
+        text: `⚡ +5 Success (${String(grp.name).slice(0, 12)})`,
         callback_data: `batch_ok_${grp.uid}_5`,
       });
     }
@@ -1603,9 +1614,21 @@ async function sendPendingNumbersList(adminChatId, searchQuery = null) {
     outText = `${outText.slice(0, 3750).trim()}\n\n_...তালিকা দীর্ঘ হওয়ায় প্রথম অংশ প্রদর্শিত হয়েছে। নির্দিষ্ট নম্বর খুঁজে পেতে 🔍 Search Number ব্যবহার করুন।_`;
   }
 
-  return sendInstant(adminChatId, outText.trim(), {
-    reply_markup: { inline_keyboard: inlineRows.slice(0, 45) },
-  });
+  const replyMarkupObj = { inline_keyboard: inlineRows.slice(0, 45) };
+  try {
+    return await sendInstant(adminChatId, outText.trim(), {
+      reply_markup: replyMarkupObj,
+    });
+  } catch (err) {
+    console.error(
+      "sendPendingNumbersList Markdown Error:",
+      err?.message || err,
+    );
+    const plainFallback = outText.replace(/[*_`]/g, "").trim();
+    return bot.sendMessage(adminChatId, plainFallback, {
+      reply_markup: replyMarkupObj,
+    });
+  }
 }
 
 async function sendFreezeConfirmationPrompt(
