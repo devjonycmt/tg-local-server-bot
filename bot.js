@@ -2471,7 +2471,9 @@ async function getAdminBalanceAccountingSummary(
   const [reportsRes, withdrawsRes, usersRes] = await Promise.all([
     supabase
       .from("user_reports")
-      .select("id, chat_id, status, rate_earned, country_id, report_number"),
+      .select(
+        "id, chat_id, status, rate_earned, country_id, report_number, withdrawal_id",
+      ),
     supabase.from("withdrawals").select("id, amount, status"),
     supabase
       .from("name_verifications")
@@ -2490,16 +2492,47 @@ async function getAdminBalanceAccountingSummary(
     return getCountryRateForReport(matchedCountry, fallbackRate);
   };
 
-  let approvedBalance = 0;
-  let approvedCount = 0;
+  // উইথড্রয়াল স্ট্যাটাস ম্যাপ (যাতে Rejected উইথড্রয়ের রিপোর্ট বাদ না পড়ে)
+  const withdrawalStatusMap = new Map();
+  let withdrawPendingBalance = 0;
+  let withdrawPendingCount = 0;
+  let withdrawSuccessBalance = 0;
+  let withdrawSuccessCount = 0;
+
+  for (const w of withdraws) {
+    withdrawalStatusMap.set(Number(w.id), w.status);
+    const amt = Number(w.amount) || 0;
+    if (w.status === "PENDING") {
+      withdrawPendingCount += 1;
+      withdrawPendingBalance = Number(
+        (withdrawPendingBalance + amt).toFixed(4),
+      );
+    } else if (w.status === "SUCCESS") {
+      withdrawSuccessCount += 1;
+      withdrawSuccessBalance = Number(
+        (withdrawSuccessBalance + amt).toFixed(4),
+      );
+    }
+  }
+
+  let unwithdrawnApprovedBalance = 0;
+  let unwithdrawnApprovedCount = 0;
   let pendingBalance = 0;
   let pendingCount = 0;
 
   for (const r of reports) {
     if (r.status === "DIGIT_SUCCESS") {
-      approvedCount += 1;
-      approvedBalance = Number((approvedBalance + getRowAmount(r)).toFixed(4));
+      const wdId = r.withdrawal_id ? Number(r.withdrawal_id) : null;
+      const wdStatus = wdId ? withdrawalStatusMap.get(wdId) : null;
+      // যেগুলো এখনো উইথড্র রিকোয়েস্টে যায়নি (অথবা উইথড্র রিজেক্ট হয়ে ফেরত এসেছে), শুধু সেগুলোই Total Approved Balance-এ থাকবে
+      if (!wdId || wdStatus === "REJECTED") {
+        unwithdrawnApprovedCount += 1;
+        unwithdrawnApprovedBalance = Number(
+          (unwithdrawnApprovedBalance + getRowAmount(r)).toFixed(4),
+        );
+      }
     } else if (r.status === "PENDING_26H") {
+      // অ্যাডমিন এখনো যেগুলো Final Success করেননি
       pendingCount += 1;
       pendingBalance = Number((pendingBalance + getRowAmount(r)).toFixed(4));
     }
@@ -2517,44 +2550,19 @@ async function getAdminBalanceAccountingSummary(
     );
   }
 
-  let withdrawPendingBalance = 0;
-  let withdrawPendingCount = 0;
-  let withdrawSuccessBalance = 0;
-  let withdrawSuccessCount = 0;
-
-  for (const w of withdraws) {
-    const amt = Number(w.amount) || 0;
-    if (w.status === "PENDING") {
-      withdrawPendingCount += 1;
-      withdrawPendingBalance = Number(
-        (withdrawPendingBalance + amt).toFixed(4),
-      );
-    } else if (w.status === "SUCCESS") {
-      withdrawSuccessCount += 1;
-      withdrawSuccessBalance = Number(
-        (withdrawSuccessBalance + amt).toFixed(4),
-      );
-    }
-  }
-
+  // যেগুলো উইথড্র দেওয়া হয়নি (ইউজারদের বর্তমান wallet_balance অথবা unwithdrawn DIGIT_SUCCESS রিপোর্ট)
   const effectiveApprovedBalance = Math.max(
-    approvedBalance,
-    Number(
-      (
-        withdrawSuccessBalance +
-        withdrawPendingBalance +
-        usersWalletTotal
-      ).toFixed(4),
-    ),
+    unwithdrawnApprovedBalance,
+    usersWalletTotal,
   );
 
-  const effectivePendingBalance = Number(
-    (pendingBalance + usersNewBalTotal).toFixed(4),
-  );
+  // অ্যাডমিন এখনো Final Success করেননি এমন ব্যালেন্স (PENDING_26H রিপোর্ট অথবা users new_balance)
+  const effectivePendingBalance =
+    pendingCount > 0 ? pendingBalance : usersNewBalTotal;
 
   return {
     approvedBalance: effectiveApprovedBalance,
-    approvedCount,
+    approvedCount: unwithdrawnApprovedCount,
     pendingBalance: effectivePendingBalance,
     pendingCount,
     withdrawPendingBalance,
