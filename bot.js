@@ -943,11 +943,17 @@ async function manuallyApprovePendingReport(reportId) {
   const uid = Number(report.chat_id);
   const nextSuccessCount = Number(userState?.success_count || 0) + 1;
   const nextWithdrawableCount = Number(userState?.withdrawable_count || 0) + 1;
-  const nextWalletBalance = Number(
-    (Number(userState?.wallet_balance || 0) + earnedRate).toFixed(4),
-  );
+  const currentNewBalance = Number(userState?.new_balance || 0);
+  // যে পরিমাণ New Balance আছে তা থেকে deduct হবে (যদি new_balance না থাকে তবে earnedRate)
+  const transferAmount =
+    currentNewBalance > 0
+      ? Number(Math.min(currentNewBalance, earnedRate).toFixed(4))
+      : Number(earnedRate.toFixed(4));
   const nextNewBalance = Number(
-    Math.max(0, Number(userState?.new_balance || 0) - earnedRate).toFixed(4),
+    Math.max(0, currentNewBalance - transferAmount).toFixed(4),
+  );
+  const nextWalletBalance = Number(
+    (Number(userState?.wallet_balance || 0) + transferAmount).toFixed(4),
   );
 
   await upsertUserState(uid, {
@@ -965,10 +971,11 @@ async function manuallyApprovePendingReport(reportId) {
       `━━━━━━━━━━━━━━━━━━━━\n` +
       `📱 *Number:* \`${report.report_number || "N/A"}\`\n` +
       `• *Approved:* *+1*\n` +
-      `• *Added to Wallet:* *+${formatAmount(earnedRate)}*\n` +
+      `• *Added to Wallet:* *+${formatAmount(transferAmount)}*\n` +
+      `• *New Balance:* *${formatAmount(nextNewBalance)}*\n` +
       `• *Wallet Balance:* *${formatAmount(nextWalletBalance)}*\n` +
       `• *Remaining Pending:* *${remainingPending.count}*\n\n` +
-      `অ্যাডমিন যাচাই শেষে নির্ধারিত রেট অনুযায়ী ডলার আপনার ওয়ালেটে যুক্ত হয়েছে।`,
+      `রিপোর্ট চেকের পর New Balance থেকে *${formatAmount(transferAmount)}* কেটে Wallet Balance-এ যুক্ত হয়েছে।`,
     getKeyboardForChat(uid),
   ).catch(() => {});
 
