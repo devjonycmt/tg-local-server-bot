@@ -18,11 +18,14 @@ if (!token || !ADMIN_ID || !SUPABASE_URL || !SUPABASE_KEY) {
   process.exit(1);
 }
 
-const DEFAULT_HOLD_HOURS = 26;
+const DEFAULT_HOLD_HOURS = 48;
+const DEFAULT_VERIFY_SECONDS = 600;
 let inMemoryHoldHours = DEFAULT_HOLD_HOURS;
+let inMemoryVerifySeconds = DEFAULT_VERIFY_SECONDS;
 let cachedWorkRate = null;
 let lastRateFetchMs = 0;
 let lastHoldFetchMs = 0;
+let lastVerifySecFetchMs = 0;
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
 const bot = new TelegramBot(token, { polling: true });
@@ -288,6 +291,55 @@ async function setHoldHours(hoursValue) {
 
   if (error && error.code !== "PGRST204") {
     console.error("Hold Hours Update Error:", error);
+  }
+  return true;
+}
+
+async function getVerifySeconds(forceFresh = false) {
+  const now = Date.now();
+  if (!forceFresh && now - lastVerifySecFetchMs < 10000) {
+    return inMemoryVerifySeconds || DEFAULT_VERIFY_SECONDS;
+  }
+
+  const { data, error } = await supabase
+    .from("bot_settings")
+    .select("*")
+    .eq("id", "default")
+    .single();
+
+  lastVerifySecFetchMs = now;
+
+  if (error && error.code !== "PGRST116") {
+    return inMemoryVerifySeconds || DEFAULT_VERIFY_SECONDS;
+  }
+
+  const dbSec = Number(data?.verify_seconds ?? data?.hold_seconds);
+  if (!isNaN(dbSec) && dbSec > 0) {
+    inMemoryVerifySeconds = Math.round(dbSec);
+    return inMemoryVerifySeconds;
+  }
+
+  return inMemoryVerifySeconds || DEFAULT_VERIFY_SECONDS;
+}
+
+async function setVerifySeconds(secondsValue) {
+  const cleanSec = Math.round(Number(secondsValue));
+  if (isNaN(cleanSec) || cleanSec <= 0) return false;
+
+  inMemoryVerifySeconds = cleanSec;
+  lastVerifySecFetchMs = Date.now();
+
+  const { error } = await supabase.from("bot_settings").upsert(
+    {
+      id: "default",
+      verify_seconds: cleanSec,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: "id" },
+  );
+
+  if (error && error.code !== "PGRST204") {
+    console.error("Verify Seconds Update Error:", error);
   }
   return true;
 }
@@ -808,103 +860,9 @@ async function getTodayAdminReportCounts() {
   return { pending, success, frozen };
 }
 
-// 26 ঘণ্টা পর ম্যাচিউর হলে সংশ্লিষ্ট দেশের রেট অনুযায়ী ওয়ালেটে ডলার যোগ করে
-async function processMatured26hReports(
-  targetChatId = null,
-  notifyUser = true,
-) {
-  let query = supabase
-    .from("user_reports")
-    .select("*")
-    .eq("status", "PENDING_26H");
-
-  if (targetChatId) {
-    query = query.eq("chat_id", targetChatId);
-  }
-
-  const { data: pending26hRows, error } = await query;
-  if (error || !pending26hRows || pending26hRows.length === 0) return;
-
-  const [currentHoldHours, fallbackRate, countries] = await Promise.all([
-    getHoldHours(),
-    getUserWorkRate(),
-    getAllCountries(false),
-  ]);
-
-  const nowMs = Date.now();
-  const maturedByUser = {};
-
-  for (const row of pending26hRows) {
-    const expiryMs = getHoldExpiryMs(row, currentHoldHours);
-    if (expiryMs <= nowMs) {
-      const matchedCountry =
-        countries.find((c) => Number(c.id) === Number(row.country_id)) ||
-        detectCountryFromNumber(row.report_number, countries).country;
-
-      const rowRate =
-        Number(row.rate_earned) > 0
-          ? Number(row.rate_earned)
-          : getCountryRateForReport(matchedCountry, fallbackRate);
-
-      const maturedTime = getDhakaTimeInfo();
-      await updateReportById(row.id, {
-        status: "DIGIT_SUCCESS",
-        country_id: matchedCountry?.id || row.country_id || null,
-        country_name: matchedCountry?.country_name || row.country_name || null,
-        rate_earned: rowRate,
-        report_date: row.report_date || maturedTime.reportDate,
-        report_month: row.report_month || maturedTime.reportMonth,
-        created_at_dhaka: row.created_at_dhaka || maturedTime.fullDateTime,
-      });
-
-      if (!maturedByUser[row.chat_id]) {
-        maturedByUser[row.chat_id] = [];
-      }
-      maturedByUser[row.chat_id].push({ ...row, _earnedDollar: rowRate });
-    }
-  }
-
-  for (const [uidStr, maturedList] of Object.entries(maturedByUser)) {
-    const uid = Number(uidStr);
-    const addedCount = maturedList.length;
-    const addedDollar = maturedList.reduce(
-      (sum, item) => sum + (Number(item._earnedDollar) || 0),
-      0,
-    );
-    const userState = await getUserState(uid);
-
-    const nextSuccessCount = Number(userState?.success_count || 0) + addedCount;
-    const nextWithdrawableCount =
-      Number(userState?.withdrawable_count || 0) + addedCount;
-    const nextWalletBalance =
-      Number(userState?.wallet_balance || 0) + addedDollar;
-
-    await upsertUserState(uid, {
-      step: "VERIFIED",
-      success_count: nextSuccessCount,
-      withdrawable_count: nextWithdrawableCount,
-      wallet_balance: nextWalletBalance,
-    });
-
-    if (notifyUser) {
-      const remainingPending = await getPending26hInfo(uid);
-      const numbersText = maturedList
-        .map((r) => `\`${r.report_number || "N/A"}\``)
-        .join(", ");
-      await sendInstant(
-        uid,
-        `✅ *${toStylishTitle("Wallet Dollar Added")}*\n` +
-          `━━━━━━━━━━━━━━━━━━━━\n` +
-          `📱 *Numbers:* ${numbersText}\n` +
-          `• *Newly Approved:* *+${addedCount}*\n` +
-          `• *Added to Wallet:* *+${formatAmount(addedDollar)}*\n` +
-          `• *Wallet Balance:* *${formatAmount(nextWalletBalance)}*\n` +
-          `• *Remaining Pending:* *${remainingPending.count}*\n\n` +
-          `২৬ ঘণ্টা পূর্ণ হওয়ায় নির্ধারিত রেট অনুযায়ী ডলার আপনার ওয়ালেটে যুক্ত হয়েছে।`,
-        getKeyboardForChat(uid),
-      ).catch(() => {});
-    }
-  }
+// অটোমেটিক সাকসেস বন্ধ: অ্যাডমিন নিজে চেক করে Manual Success করবেন
+async function processMatured26hReports() {
+  return;
 }
 
 async function getPending26hInfo(chatId) {
@@ -936,6 +894,82 @@ async function getPending26hInfo(chatId) {
     count: activeCount,
     maxRemainingMs,
     remainingText: formatRemainingDuration(maxRemainingMs),
+  };
+}
+
+// অ্যাডমিন ম্যানুয়ালি চেক করে পেন্ডিং (48h) রিপোর্টকে Final Success করে ওয়ালেটে ডলার যোগ করবে
+async function manuallyApprovePendingReport(reportId) {
+  const report = await getReportById(reportId);
+  if (!report) {
+    return { ok: false, message: "রিপোর্ট খুঁজে পাওয়া যায়নি।" };
+  }
+  if (report.status === "DIGIT_SUCCESS") {
+    return {
+      ok: false,
+      message: "এই নম্বরটি ইতিমধ্যেই Final Success করা হয়েছে।",
+    };
+  }
+  if (report.status === "FROZEN") {
+    return { ok: false, message: "এই নম্বরটি Frozen অবস্থায় আছে।" };
+  }
+
+  const [fallbackRate, countries, userState] = await Promise.all([
+    getUserWorkRate(),
+    getAllCountries(false),
+    getUserState(report.chat_id),
+  ]);
+
+  const matchedCountry =
+    countries.find((c) => Number(c.id) === Number(report.country_id)) ||
+    detectCountryFromNumber(report.report_number, countries).country;
+
+  const earnedRate =
+    Number(report.rate_earned) > 0
+      ? Number(report.rate_earned)
+      : getCountryRateForReport(matchedCountry, fallbackRate);
+
+  const maturedTime = getDhakaTimeInfo();
+  await updateReportById(report.id, {
+    status: "DIGIT_SUCCESS",
+    country_id: matchedCountry?.id || report.country_id || null,
+    country_name: matchedCountry?.country_name || report.country_name || null,
+    rate_earned: earnedRate,
+    report_date: report.report_date || maturedTime.reportDate,
+    report_month: report.report_month || maturedTime.reportMonth,
+    created_at_dhaka: report.created_at_dhaka || maturedTime.fullDateTime,
+  });
+
+  const uid = Number(report.chat_id);
+  const nextSuccessCount = Number(userState?.success_count || 0) + 1;
+  const nextWithdrawableCount = Number(userState?.withdrawable_count || 0) + 1;
+  const nextWalletBalance = Number(userState?.wallet_balance || 0) + earnedRate;
+
+  await upsertUserState(uid, {
+    step: "VERIFIED",
+    success_count: nextSuccessCount,
+    withdrawable_count: nextWithdrawableCount,
+    wallet_balance: nextWalletBalance,
+  });
+
+  const remainingPending = await getPending26hInfo(uid);
+  await sendInstant(
+    uid,
+    `✅ *${toStylishTitle("Wallet Dollar Added")}*\n` +
+      `━━━━━━━━━━━━━━━━━━━━\n` +
+      `📱 *Number:* \`${report.report_number || "N/A"}\`\n` +
+      `• *Approved:* *+1*\n` +
+      `• *Added to Wallet:* *+${formatAmount(earnedRate)}*\n` +
+      `• *Wallet Balance:* *${formatAmount(nextWalletBalance)}*\n` +
+      `• *Remaining Pending:* *${remainingPending.count}*\n\n` +
+      `অ্যাডমিন যাচাই শেষে নির্ধারিত রেট অনুযায়ী ডলার আপনার ওয়ালেটে যুক্ত হয়েছে।`,
+    getKeyboardForChat(uid),
+  ).catch(() => {});
+
+  return {
+    ok: true,
+    report,
+    earnedRate,
+    nextWalletBalance,
   };
 }
 
@@ -1331,8 +1365,8 @@ async function sendPendingNumbersList(adminChatId, searchQuery = null) {
     return sendInstant(
       adminChatId,
       cleanQuery
-        ? `🔍 *${toStylishTitle("Pending Search Result")}*\n━━━━━━━━━━━━━━━━━━━━\n📱 *Query:* \`${cleanQuery}\`\n_এই নম্বরের সাথে মিলে যাওয়া কোনো Pending (26h) অ্যাকাউন্ট পাওয়া যায়নি।_`
-        : `⏳ *${toStylishTitle("All Pending Numbers")}*\n━━━━━━━━━━━━━━━━━━━━\n_বর্তমানে কোনো ইউজারের Pending (26h) নম্বর নেই।_`,
+        ? `🔍 *${toStylishTitle("Pending Search Result")}*\n━━━━━━━━━━━━━━━━━━━━\n📱 *Query:* \`${cleanQuery}\`\n_এই নম্বরের সাথে মিলে যাওয়া কোনো Pending (48h) অ্যাকাউন্ট পাওয়া যায়নি।_`
+        : `⏳ *${toStylishTitle("All Pending Numbers")}*\n━━━━━━━━━━━━━━━━━━━━\n_বর্তমানে কোনো ইউজারের Pending (48h) নম্বর নেই।_`,
       {
         reply_markup: {
           inline_keyboard: [
@@ -1381,7 +1415,11 @@ async function sendPendingNumbersList(adminChatId, searchQuery = null) {
 
     inlineRows.push([
       {
-        text: `🧊 Frozen #${row.id} (${row.report_number || "N/A"})`,
+        text: `✅ Success #${row.id} (${row.report_number || "N/A"})`,
+        callback_data: `manual_ok_${row.id}_${row.chat_id}`,
+      },
+      {
+        text: `🧊 Frozen #${row.id}`,
         callback_data: `ask_freeze_${row.id}_${row.chat_id}`,
       },
     ]);
@@ -1667,7 +1705,11 @@ function formatGoodAndBadReports(
       if (isAdminView) {
         freezeButtons.push([
           {
-            text: `🧊 Frozen #${pRow.id} (${pRow.report_number || "N/A"})`,
+            text: `✅ Success #${pRow.id} (${pRow.report_number || "N/A"})`,
+            callback_data: `manual_ok_${pRow.id}_${pRow.chat_id}`,
+          },
+          {
+            text: `🧊 Frozen #${pRow.id}`,
             callback_data: `ask_freeze_${pRow.id}_${pRow.chat_id}`,
           },
         ]);
@@ -2085,13 +2127,19 @@ async function setUserBlockStatus(targetUserId, shouldBlock) {
 }
 
 async function sendAdminDashboardMenu(chatId) {
-  const [currentHoldHours, withdrawEnabled, pendingRes, countries] =
-    await Promise.all([
-      getHoldHours(),
-      getWithdrawSystemEnabled(),
-      supabase.from("withdrawals").select("id, amount").eq("status", "PENDING"),
-      getAllCountries(true),
-    ]);
+  const [
+    currentHoldHours,
+    currentVerifySec,
+    withdrawEnabled,
+    pendingRes,
+    countries,
+  ] = await Promise.all([
+    getHoldHours(),
+    getVerifySeconds(),
+    getWithdrawSystemEnabled(),
+    supabase.from("withdrawals").select("id, amount").eq("status", "PENDING"),
+    getAllCountries(true),
+  ]);
 
   const pendingRows = pendingRes.data || [];
   const pendingCount = pendingRows.length;
@@ -2108,7 +2156,8 @@ async function sendAdminDashboardMenu(chatId) {
     chatId,
     `📊 *${toStylishTitle("Admin Dashboard")}*\n` +
       `━━━━━━━━━━━━━━━━━━━━\n` +
-      `• *Success Hold Time:* *${formatNumberValue(currentHoldHours)}* hours\n` +
+      `• *Verify Wait Time:* *${currentVerifySec}s*\n` +
+      `• *Full Report Window:* *${formatNumberValue(currentHoldHours)}* hours\n` +
       `• *Withdraw System:* *${withdrawEnabled ? "🟢 ON" : "🔴 OFF"}*\n` +
       `• *Countries:* *${countries.length}* (Capacity: *${totalCap}*)\n` +
       `• *Pending Withdraws:* *${pendingCount}* (*${formatAmount(pendingTotalAmount)}*)\n\n` +
@@ -2120,7 +2169,7 @@ async function sendAdminDashboardMenu(chatId) {
             { text: "🌍 Capacity", callback_data: "cap_manage_list" },
             { text: "➕ Add Country", callback_data: "cap_add_prompt" },
           ],
-          [{ text: "⏱️ Hold Hours", callback_data: "adm_set_hold_hours" }],
+          [{ text: "⏱️ Verify Seconds", callback_data: "adm_set_verify_sec" }],
           [
             {
               text: withdrawEnabled
@@ -2163,6 +2212,17 @@ async function promptHoldHoursInput(chatId) {
   return sendInstant(
     chatId,
     `⏱️ *${toStylishTitle("Success Hold Hours")}*\n━━━━━━━━━━━━━━━━━━━━\n• *Current Hold Time:* *${formatNumberValue(currentHours)}* hours\n\nনম্বর অনুমোদনের পর কত ঘণ্টা পেন্ডিং দেখাতে চান তা লিখে পাঠান (যেমন: \`26\`, \`12\`, \`24\` বা \`0.5\`):`,
+    getKeyboardForChat(chatId),
+  );
+}
+
+async function promptVerifySecondsInput(chatId) {
+  const currentSec = await getVerifySeconds();
+  await upsertUserState(chatId, { step: "ADMIN_AWAITING_VERIFY_SEC" });
+
+  return sendInstant(
+    chatId,
+    `⏱️ *${toStylishTitle("Verify Wait Seconds")}*\n━━━━━━━━━━━━━━━━━━━━\n• *Current Wait Time:* *${currentSec}s*\n\nঅ্যাকাউন্ট Success করার পর ইউজারকে কত সেকেন্ড অপেক্ষা করতে হবে তা লিখে পাঠান (যেমন: \`600\` বা \`400\`):`,
     getKeyboardForChat(chatId),
   );
 }
@@ -2358,10 +2418,9 @@ bot.onText(/\/start/, async (msg) => {
   }
 
   if (Number(chatId) === Number(ADMIN_ID)) {
-    const [currentHoldHours, todayCounts] = await Promise.all([
-      getHoldHours(),
-      getTodayAdminReportCounts(),
-    ]);
+    const [currentHoldHours, currentVerifySec, todayCounts] = await Promise.all(
+      [getHoldHours(), getVerifySeconds(), getTodayAdminReportCounts()],
+    );
     await upsertUserState(chatId, {
       full_name: existingUser?.full_name || tgName,
       step: "VERIFIED",
@@ -2374,7 +2433,7 @@ bot.onText(/\/start/, async (msg) => {
       `👑 *${toStylishTitle("Welcome Admin")}*, *${existingUser?.full_name || tgName}*\n` +
         `━━━━━━━━━━━━━━━━━━━━\n` +
         `🟢 *Status:* *System Active*\n` +
-        `⏱️ *Hold:* *${formatNumberValue(currentHoldHours)}h*\n` +
+        `⏱️ *Verify Wait:* *${currentVerifySec}s*  ·  📋 *Report:* *${formatNumberValue(currentHoldHours)}h*\n` +
         `━━━━━━━━━━━━━━━━━━━━\n` +
         `📊 *${toStylishTitle("Today Report Counts")}*\n` +
         `• *⏳ Pending:* *${todayCounts.pending}*\n` +
@@ -2471,8 +2530,44 @@ bot.on("callback_query", async (query) => {
   const clickerChatId = query.message.chat.id;
   const kb = getKeyboardForChat(clickerChatId);
 
-  if (data === "wd_done_noop") {
+  if (data === "wd_done_noop" || data === "ver_done_noop") {
     return bot.answerCallbackQuery(query.id);
+  }
+
+  if (data.startsWith("chk_ver_")) {
+    const [, , , readyAtStr] = data.split("_");
+    const readyAtMs = Number(readyAtStr);
+    const leftSec = Math.ceil((readyAtMs - Date.now()) / 1000);
+
+    if (leftSec > 0) {
+      return bot.answerCallbackQuery(query.id, {
+        text: `⏳ Wait ${leftSec}s`,
+        show_alert: false,
+      });
+    }
+
+    await bot
+      .editMessageReplyMarkup(
+        {
+          inline_keyboard: [
+            [
+              {
+                text: "✅ Account Verification Successful",
+                callback_data: "ver_done_noop",
+              },
+            ],
+          ],
+        },
+        {
+          chat_id: clickerChatId,
+          message_id: query.message.message_id,
+        },
+      )
+      .catch(() => {});
+
+    return bot.answerCallbackQuery(query.id, {
+      text: "✅ Account Verification Successful",
+    });
   }
 
   const clickerState = await getUserState(clickerChatId);
@@ -2564,6 +2659,41 @@ bot.on("callback_query", async (query) => {
       return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
     await promptHoldHoursInput(ADMIN_ID);
     return bot.answerCallbackQuery(query.id);
+  } else if (data === "adm_set_verify_sec") {
+    if (Number(clickerChatId) !== Number(ADMIN_ID))
+      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
+    await promptVerifySecondsInput(ADMIN_ID);
+    return bot.answerCallbackQuery(query.id);
+  } else if (data.startsWith("manual_ok_")) {
+    if (Number(clickerChatId) !== Number(ADMIN_ID))
+      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
+    const [, , reportIdStr] = data.split("_");
+    const res = await manuallyApprovePendingReport(Number(reportIdStr));
+    if (!res.ok) {
+      return bot.answerCallbackQuery(query.id, {
+        text: res.message,
+        show_alert: true,
+      });
+    }
+    const timeInfo = getDhakaTimeInfo();
+    const doneMsg =
+      `✅ *${toStylishTitle("Manual Final Success")}*\n` +
+      `━━━━━━━━━━━━━━━━━━━━\n` +
+      `🆔 *Report ID:* \`${res.report.id}\`\n` +
+      `👤 *User:* *${res.report.full_name || `User ${res.report.chat_id}`}* (\`${res.report.chat_id}\`)` +
+      `${highlightNumberBlock(res.report.report_number || "N/A")}` +
+      `💵 *Added:* *${formatAmount(res.earnedRate)}*\n` +
+      `🕒 *Time:* _${timeInfo.fullDateTime}_`;
+    await bot
+      .editMessageText(doneMsg, {
+        chat_id: ADMIN_ID,
+        message_id: query.message.message_id,
+        parse_mode: "Markdown",
+      })
+      .catch(() => sendInstant(ADMIN_ID, doneMsg, kb));
+    return bot.answerCallbackQuery(query.id, {
+      text: "Final Success সম্পন্ন হয়েছে",
+    });
   } else if (data === "adm_broadcast") {
     if (Number(clickerChatId) !== Number(ADMIN_ID))
       return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
@@ -2759,7 +2889,7 @@ bot.on("callback_query", async (query) => {
           `🔢 *Digit:* \`${digVal}\`\n` +
           `🕒 *Time:* _${timeInfo.fullDateTime}_\n` +
           `⏳ *Remaining Pending:* *${pending26hInfo.count}*\n\n` +
-          `২৬ ঘণ্টার পেন্ডিং সময়ের মধ্যে আপনার এই নম্বরটি নষ্ট/ফ্রোজেন হিসেবে চিহ্নিত হয়েছে। আপনি *📊 Report Check* থেকে এটি দেখতে পারবেন।`,
+          `৪৮ ঘণ্টার রিভিউ সময়ের মধ্যে আপনার এই নম্বরটি নষ্ট/ফ্রোজেন হিসেবে চিহ্নিত হয়েছে। আপনি *📊 Report Check* থেকে এটি দেখতে পারবেন।`,
         { parse_mode: "Markdown", ...getKeyboardForChat(targetUserId) },
       )
       .catch(() => {});
@@ -2902,14 +3032,21 @@ bot.on("callback_query", async (query) => {
     const reportId = Number(reportIdStr);
     const targetUserId = Number(userIdStr);
 
-    const [report, userState, activeHoldHours, fallbackRate, countries] =
-      await Promise.all([
-        getReportById(reportId),
-        getUserState(targetUserId),
-        getHoldHours(),
-        getUserWorkRate(),
-        getAllCountries(false),
-      ]);
+    const [
+      report,
+      userState,
+      activeHoldHours,
+      verifySeconds,
+      fallbackRate,
+      countries,
+    ] = await Promise.all([
+      getReportById(reportId),
+      getUserState(targetUserId),
+      getHoldHours(),
+      getVerifySeconds(),
+      getUserWorkRate(),
+      getAllCountries(false),
+    ]);
 
     if (
       report?.status === "PENDING_26H" ||
@@ -2930,6 +3067,7 @@ bot.on("callback_query", async (query) => {
         : getCountryRateForReport(matchedCountry, fallbackRate);
 
     const holdDurationMs = activeHoldHours * 60 * 60 * 1000;
+    const verifyReadyAtMs = Date.now() + verifySeconds * 1000;
     const targetTgName =
       report?.full_name || userState?.full_name || `User ${targetUserId}`;
     const numberVal = report?.report_number || "N/A";
@@ -2959,25 +3097,57 @@ bot.on("callback_query", async (query) => {
     const currentSuccessCount = Number(userState?.success_count || 0);
     const pending26hInfo = await getPending26hInfo(targetUserId);
 
-    bot
+    const sentUserMsg = await bot
       .sendMessage(
         targetUserId,
-        `✅ *${toStylishTitle("Account Success Submitted")}*\n` +
-          `━━━━━━━━━━━━━━━━━━━━\n` +
-          `📱 *Number:* \`${numberVal}\`\n` +
-          `🔢 *Digit:* \`${digitVal}\`\n` +
-          `💵 *Country Rate:* *${formatAmount(earnedRate)}*\n` +
-          `🕒 *Time:* _${timeInfo.fullDateTime}_\n` +
-          `• *Approved Success:* *${currentSuccessCount}*\n` +
-          `• *${formatNumberValue(activeHoldHours)}h Pending:* *${pending26hInfo.count}* (*${pending26hInfo.remainingText}*)\n` +
-          `━━━━━━━━━━━━━━━━━━━━\n` +
-          `🎉 আপনার অ্যাকাউন্টটি **Success হিসেবে জমা হয়েছে**। এখন ওয়ালেটে *${formatAmount(earnedRate)}* যুক্ত হওয়ার জন্য **${formatNumberValue(activeHoldHours)} ঘণ্টা** অপেক্ষা করতে হবে।`,
-        { parse_mode: "Markdown", ...getKeyboardForChat(targetUserId) },
+        `📱 *The phone Number*\n` +
+          `\`${numberVal}\`\n` +
+          `*is Successfully received.*\n` +
+          `⚠️ *Please logout the account from your device and wait ${verifySeconds} seconds.*\n` +
+          `✅ *Your account will be verified automatically.*\n\n` +
+          `📋 _${formatNumberValue(activeHoldHours)} ঘণ্টার মধ্যে পূর্ণ রিপোর্ট জানানো হবে।_`,
+        {
+          parse_mode: "Markdown",
+          reply_markup: {
+            inline_keyboard: [
+              [
+                {
+                  text: `⏳ Wait ${verifySeconds}s`,
+                  callback_data: `chk_ver_${reportId}_${verifyReadyAtMs}`,
+                },
+              ],
+            ],
+          },
+        },
       )
-      .catch(() => {});
+      .catch(() => null);
+
+    // নির্দিষ্ট সেকেন্ড পূর্ণ হলে বাটনে "✅ Account Verification Successful" আপডেট হবে (অটো ব্যালেন্স যোগ হবে না)
+    if (sentUserMsg?.message_id) {
+      setTimeout(() => {
+        bot
+          .editMessageReplyMarkup(
+            {
+              inline_keyboard: [
+                [
+                  {
+                    text: "✅ Account Verification Successful",
+                    callback_data: "ver_done_noop",
+                  },
+                ],
+              ],
+            },
+            {
+              chat_id: targetUserId,
+              message_id: sentUserMsg.message_id,
+            },
+          )
+          .catch(() => {});
+      }, verifySeconds * 1000);
+    }
 
     bot.editMessageText(
-      `✅ *${toStylishTitle("Success Submitted to Hold")}*\n` +
+      `✅ *${toStylishTitle("Success Submitted")}*\n` +
         `━━━━━━━━━━━━━━━━━━━━\n` +
         `🆔 *Report ID:* \`${reportId}\`\n` +
         `👤 *Name:* *${targetTgName}*\n` +
@@ -2986,6 +3156,7 @@ bot.on("callback_query", async (query) => {
         `${highlightSuccessBox("SUCCESS")}` +
         `🔢 *Digit:* \`${digitVal}\`\n` +
         `💵 *Rate:* *${formatAmount(earnedRate)}*\n` +
+        `⏱️ *Verify Wait:* *${verifySeconds}s*\n` +
         `🕒 *Time:* _${timeInfo.fullDateTime}_\n` +
         `🏆 *Success Count:* *${currentSuccessCount}*\n` +
         `⏳ *${formatNumberValue(activeHoldHours)}h Pending:* *${pending26hInfo.count}* (*${pending26hInfo.remainingText}*)`,
@@ -3500,6 +3671,30 @@ bot.on("message", async (msg) => {
   if (
     Number(chatId) === Number(ADMIN_ID) &&
     currentState &&
+    currentState.step === "ADMIN_AWAITING_VERIFY_SEC"
+  ) {
+    const parsedSec = Math.round(Number(text.trim()));
+    if (isNaN(parsedSec) || parsedSec <= 0) {
+      return sendInstant(
+        ADMIN_ID,
+        "❌ অনুগ্রহ করে ০-এর বড় সঠিক সেকেন্ড লিখুন (যেমন: `600` বা `400`)।",
+        kb,
+      );
+    }
+    const ok = await setVerifySeconds(parsedSec);
+    await upsertUserState(ADMIN_ID, { step: "VERIFIED" });
+    return sendInstant(
+      ADMIN_ID,
+      ok
+        ? `✅ *${toStylishTitle("Verify Seconds Updated")}*\n━━━━━━━━━━━━━━━━━━━━\nএখন থেকে অ্যাকাউন্ট Success করার পর ইউজারকে *${parsedSec}s* অপেক্ষা করতে হবে।`
+        : "❌ Verify Seconds সংরক্ষণ করা যায়নি।",
+      kb,
+    );
+  }
+
+  if (
+    Number(chatId) === Number(ADMIN_ID) &&
+    currentState &&
     currentState.step === "ADMIN_AWAITING_HOLD_HOURS"
   ) {
     const parsedHours = Number(text.trim());
@@ -3764,7 +3959,7 @@ bot.on("message", async (msg) => {
     if (isAdminUser) {
       keyboardRows.push([
         {
-          text: "⏳ All Pending (26h) & Frozen",
+          text: "⏳ All Pending (48h) & Frozen",
           callback_data: "rep_all_pending",
         },
       ]);
@@ -3868,10 +4063,6 @@ bot.on("message", async (msg) => {
   }
 });
 
-setInterval(() => {
-  processMatured26hReports(null, true).catch((err) =>
-    console.error("Interval Hold Maturation Error:", err),
-  );
-}, 60 * 1000);
+// Automatic success disabled — admin approves manually after checking
 
 console.log("Bot is running in Fast Mode...");
