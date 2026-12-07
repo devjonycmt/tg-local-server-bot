@@ -823,6 +823,7 @@ async function upsertUserState(chatId, data) {
       delete safePayload.is_blocked;
       delete safePayload.wallet_balance;
       delete safePayload.new_balance;
+      delete safePayload.username;
       const { error: retryErr } = await supabase
         .from("name_verifications")
         .upsert(safePayload, { onConflict: "chat_id" });
@@ -2369,7 +2370,7 @@ async function sendUserInfoCard(
     supabase.from("user_reports").select("id, status").eq("chat_id", parsedId),
     supabase
       .from("withdrawals")
-      .select("id, amount, status")
+      .select("id, username, amount, status")
       .eq("chat_id", parsedId),
   ]);
 
@@ -2399,6 +2400,17 @@ async function sendUserInfoCard(
       ? "✅ VERIFIED"
       : userState?.step || "UNKNOWN";
   const userName = userState?.full_name || "Unknown / Not Registered";
+  const rawUsername = String(
+    userState?.username ||
+      userWithdraws.find((w) => w.username && w.username !== "Not set")
+        ?.username ||
+      "",
+  ).trim();
+  const usernameDisplay = rawUsername
+    ? rawUsername.startsWith("@")
+      ? rawUsername
+      : `@${rawUsername}`
+    : "Not set";
   const cycleSuccess = Number(userState?.success_count || 0);
 
   const infoText =
@@ -3019,6 +3031,9 @@ bot.onText(/\/(admin|panel)/, async (msg) => {
 bot.onText(/\/start/, async (msg) => {
   const chatId = msg.chat.id;
   const tgName = getTelegramFullName(msg.from);
+  const usernameDisplay = msg.from?.username
+    ? `@${msg.from.username}`
+    : "Not set";
   const existingUser = await getUserState(chatId);
   const kb = getKeyboardForChat(chatId);
 
@@ -3028,6 +3043,9 @@ bot.onText(/\/start/, async (msg) => {
     );
     await upsertUserState(chatId, {
       full_name: existingUser?.full_name || tgName,
+      username: msg.from?.username
+        ? `@${msg.from.username}`
+        : existingUser?.username || null,
       step: "VERIFIED",
       success_count: existingUser?.success_count || 0,
       withdrawable_count: existingUser?.withdrawable_count || 0,
@@ -3066,9 +3084,13 @@ bot.onText(/\/start/, async (msg) => {
       getUserWalletSummary(chatId, existingUser),
     ]);
 
-    upsertUserState(chatId, { full_name: displayName, step: "VERIFIED" }).catch(
-      () => {},
-    );
+    upsertUserState(chatId, {
+      full_name: displayName,
+      username: msg.from?.username
+        ? `@${msg.from.username}`
+        : existingUser.username || null,
+      step: "VERIFIED",
+    }).catch(() => {});
 
     return sendInstant(
       chatId,
@@ -3099,6 +3121,7 @@ bot.onText(/\/start/, async (msg) => {
 
   await upsertUserState(chatId, {
     full_name: tgName,
+    username: msg.from?.username ? `@${msg.from.username}` : null,
     step: "PENDING_VERIFY",
     success_count: 0,
     withdrawable_count: 0,
@@ -3117,7 +3140,7 @@ bot.onText(/\/start/, async (msg) => {
 
   bot.sendMessage(
     ADMIN_ID,
-    `📩 *${toStylishTitle("New User Request")}*\n━━━━━━━━━━━━━━━━━━━━\n👤 *Name:* *${tgName}*\n🆔 *TG ID:* \`${chatId}\``,
+    `📩 *${toStylishTitle("New User Request")}*\n━━━━━━━━━━━━━━━━━━━━\n👤 *Name:* *${tgName}*\n🔹 *Username:* ${usernameDisplay}\n🆔 *TG ID:* \`${chatId}\``,
     {
       parse_mode: "Markdown",
       reply_markup: {
