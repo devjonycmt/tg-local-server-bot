@@ -3100,12 +3100,14 @@ bot.on("callback_query", async (query) => {
     const sentUserMsg = await bot
       .sendMessage(
         targetUserId,
-        `📱 *The phone Number*\n` +
-          `\`${numberVal}\`\n` +
-          `*is Successfully received.*\n` +
+        `╭───────────────╮\n` +
+          `  📱 *${toStylishTitle("Number Received")}*\n` +
+          `╰───────────────╯\n` +
+          `• *Number:* \`${numberVal}\`\n` +
+          `• *Status:* *Successfully Received*\n` +
+          `━━━━━━━━━━━━━━━━━━━━\n` +
           `⚠️ *Please logout the account from your device and wait ${verifySeconds} seconds.*\n` +
-          `✅ *Your account will be verified automatically.*\n\n` +
-          `📋 _${formatNumberValue(activeHoldHours)} ঘণ্টার মধ্যে পূর্ণ রিপোর্ট জানানো হবে।_`,
+          `✅ *Your account will be verified automatically.*`,
         {
           parse_mode: "Markdown",
           reply_markup: {
