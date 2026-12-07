@@ -3570,27 +3570,6 @@ bot.on("callback_query", async (query) => {
         });
 
         await bot
-          .sendMessage(
-            targetUserId,
-            `╭────────────────────╮\n` +
-              `  💳 *${toStylishTitle("New Balance Added")}*\n` +
-              `╰────────────────────╯\n` +
-              `📱 *Number:* \`${numberVal}\`\n` +
-              `━━━━━━━━━━━━━━━━━━━━\n` +
-              `📊 *Status:* *New Register*\n` +
-              `💰 *Price:* *${formatAmount(displayPrice)}*\n` +
-              `💳 *New Balance:* *${formatAmount(updatedNewBalance)}*\n` +
-              `━━━━━━━━━━━━━━━━━━━━\n` +
-              `_আপনার New Balance-এ *${formatAmount(displayPrice)}* যুক্ত হয়েছে; পরবর্তী সফল নম্বরেও এটি যোগ হতে থাকবে।_`,
-            {
-              parse_mode: "Markdown",
-              reply_to_message_id: sentUserMsg.message_id,
-              ...getKeyboardForChat(targetUserId),
-            },
-          )
-          .catch(() => {});
-
-        await bot
           .editMessageReplyMarkup(
             {
               inline_keyboard: [
