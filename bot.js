@@ -774,6 +774,7 @@ async function upsertUserState(chatId, data) {
       const safePayload = { ...payload };
       delete safePayload.is_blocked;
       delete safePayload.wallet_balance;
+      delete safePayload.new_balance;
       const { error: retryErr } = await supabase
         .from("name_verifications")
         .upsert(safePayload, { onConflict: "chat_id" });
@@ -860,7 +861,7 @@ async function getTodayAdminReportCounts() {
   return { pending, success, frozen };
 }
 
-// অটোমেটিক সাকসেস বন্ধ: অ্যাডমিন নিজে চেক করে Manual Success করবেন
+// অটোমেটিক সাকসেস বন্ধ: ৪৮ ঘণ্টার মধ্যে/পরে অ্যাডমিন নিজে চেক করে Manual Success করবেন
 async function processMatured26hReports() {
   return;
 }
@@ -3124,10 +3125,22 @@ bot.on("callback_query", async (query) => {
       )
       .catch(() => null);
 
-    // নির্দিষ্ট সেকেন্ড পূর্ণ হলে বাটনে "✅ Account Verification Successful" আপডেট হবে (অটো ব্যালেন্স যোগ হবে না)
     if (sentUserMsg?.message_id) {
-      setTimeout(() => {
-        bot
+      const displayPrice =
+        earnedRate > 0 ? earnedRate : Number(matchedCountry?.new_rate) || 0;
+
+      setTimeout(async () => {
+        const freshState = await getUserState(targetUserId);
+        const prevNewBalance = Number(freshState?.new_balance || 0);
+        const updatedNewBalance = Number(
+          (prevNewBalance + displayPrice).toFixed(4),
+        );
+
+        await upsertUserState(targetUserId, {
+          new_balance: updatedNewBalance,
+        });
+
+        await bot
           .editMessageReplyMarkup(
             {
               inline_keyboard: [
@@ -3142,6 +3155,26 @@ bot.on("callback_query", async (query) => {
             {
               chat_id: targetUserId,
               message_id: sentUserMsg.message_id,
+            },
+          )
+          .catch(() => {});
+
+        await bot
+          .sendMessage(
+            targetUserId,
+            `╭────────────────────╮\n` +
+              `  ✅ *${toStylishTitle("Verified Successfully")}*\n` +
+              `╰────────────────────╯\n` +
+              `📱 *Number:* \`${numberVal}\`\n` +
+              `━━━━━━━━━━━━━━━━━━━━\n` +
+              `📊 *Status:* *New Register*\n` +
+              `💰 *Price:* *${formatAmount(displayPrice)}*\n` +
+              `💳 *New Balance:* *${formatAmount(updatedNewBalance)}*\n` +
+              `━━━━━━━━━━━━━━━━━━━━\n` +
+              `_৪৮ ঘণ্টা রিপোর্ট চেকের পর চূড়ান্ত ব্যালেন্স ওয়ালেটে যুক্ত হবে।_`,
+            {
+              parse_mode: "Markdown",
+              ...getKeyboardForChat(targetUserId),
             },
           )
           .catch(() => {});
