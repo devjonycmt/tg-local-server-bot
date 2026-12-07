@@ -1321,11 +1321,6 @@ async function getUserWalletSummary(chatId, currentUserState = null) {
   };
 }
 
-async function getSyncedWithdrawableCount(chatId, currentUserState = null) {
-  const summary = await getUserWalletSummary(chatId, currentUserState);
-  return summary.availCount;
-}
-
 async function createUserReport(
   chatId,
   fullName,
@@ -2400,6 +2395,209 @@ async function sendUserInfoCard(
   return sendInstant(adminChatId, infoText, actionButtons);
 }
 
+// কোন ইউজার আপনার কাছে কত ডলার পাবে তার বিস্তারিত লিস্ট দেখায়
+async function sendUserBalancesBreakdown(adminChatId) {
+  const [usersRes, reportsRes, withdrawsRes, countries, fallbackRate] =
+    await Promise.all([
+      supabase
+        .from("name_verifications")
+        .select(
+          "chat_id, full_name, wallet_balance, withdrawable_count, new_balance",
+        ),
+      supabase
+        .from("user_reports")
+        .select(
+          "id, chat_id, full_name, status, rate_earned, country_id, report_number, withdrawal_id",
+        ),
+      supabase.from("withdrawals").select("id, status"),
+      getAllCountries(false),
+      getUserWorkRate(),
+    ]);
+
+  if (usersRes.error || reportsRes.error) {
+    return sendInstant(
+      adminChatId,
+      "❌ ইউজার ব্যালেন্স লিস্ট লোড করা যায়নি।",
+      getKeyboardForChat(adminChatId),
+    );
+  }
+
+  const withdrawalStatusMap = new Map();
+  for (const w of withdrawsRes.data || []) {
+    withdrawalStatusMap.set(Number(w.id), w.status);
+  }
+
+  const getRowAmount = (r) => {
+    if (Number(r.rate_earned) > 0) return Number(r.rate_earned);
+    const matchedCountry =
+      countries.find((c) => Number(c.id) === Number(r.country_id)) ||
+      detectCountryFromNumber(r.report_number, countries).country;
+    return getCountryRateForReport(matchedCountry, fallbackRate);
+  };
+
+  const userMap = new Map();
+
+  for (const u of usersRes.data || []) {
+    const uid = Number(u.chat_id);
+    if (!uid || uid === Number(ADMIN_ID)) continue;
+    userMap.set(uid, {
+      uid,
+      name: u.full_name || `User ${uid}`,
+      availCount: Number(u.withdrawable_count) || 0,
+      walletBalance: Number(u.wallet_balance) || 0,
+      pendingCount: 0,
+      pendingBalance: 0,
+      computedUnwithdrawnDollar: 0,
+      computedUnwithdrawnCount: 0,
+      fallbackNewBalance: Number(u.new_balance) || 0,
+    });
+  }
+
+  for (const r of reportsRes.data || []) {
+    const uid = Number(r.chat_id);
+    if (!uid || uid === Number(ADMIN_ID)) continue;
+    if (!userMap.has(uid)) {
+      userMap.set(uid, {
+        uid,
+        name: r.full_name || `User ${uid}`,
+        availCount: 0,
+        walletBalance: 0,
+        pendingCount: 0,
+        pendingBalance: 0,
+        computedUnwithdrawnDollar: 0,
+        computedUnwithdrawnCount: 0,
+        fallbackNewBalance: 0,
+      });
+    }
+
+    const entry = userMap.get(uid);
+    if (r.full_name && (!entry.name || entry.name.startsWith("User "))) {
+      entry.name = r.full_name;
+    }
+
+    if (r.status === "DIGIT_SUCCESS") {
+      const wdId = r.withdrawal_id ? Number(r.withdrawal_id) : null;
+      const wdStatus = wdId ? withdrawalStatusMap.get(wdId) : null;
+      if (!wdId || wdStatus === "REJECTED") {
+        entry.computedUnwithdrawnCount += 1;
+        entry.computedUnwithdrawnDollar = Number(
+          (entry.computedUnwithdrawnDollar + getRowAmount(r)).toFixed(4),
+        );
+      }
+    } else if (r.status === "PENDING_26H") {
+      entry.pendingCount += 1;
+      entry.pendingBalance = Number(
+        (entry.pendingBalance + getRowAmount(r)).toFixed(4),
+      );
+    }
+  }
+
+  const activeOwedUsers = [];
+  let grandWalletTotal = 0;
+  let grandPendingTotal = 0;
+  let grandTotalOwed = 0;
+
+  for (const entry of userMap.values()) {
+    const finalAvailCount = Math.max(
+      entry.availCount,
+      entry.computedUnwithdrawnCount,
+    );
+    const finalWalletBalance =
+      finalAvailCount <= 0
+        ? 0
+        : entry.walletBalance > 0
+          ? Number(
+              Math.max(
+                entry.walletBalance,
+                entry.computedUnwithdrawnDollar,
+              ).toFixed(4),
+            )
+          : Number(entry.computedUnwithdrawnDollar.toFixed(4));
+
+    const finalPendingBalance =
+      entry.pendingCount > 0
+        ? Number(entry.pendingBalance.toFixed(4))
+        : Number(entry.fallbackNewBalance.toFixed(4));
+
+    const userTotalDue = Number(
+      (finalWalletBalance + finalPendingBalance).toFixed(4),
+    );
+
+    if (userTotalDue > 0 || finalAvailCount > 0 || entry.pendingCount > 0) {
+      grandWalletTotal = Number(
+        (grandWalletTotal + finalWalletBalance).toFixed(4),
+      );
+      grandPendingTotal = Number(
+        (grandPendingTotal + finalPendingBalance).toFixed(4),
+      );
+      grandTotalOwed = Number((grandTotalOwed + userTotalDue).toFixed(4));
+
+      activeOwedUsers.push({
+        ...entry,
+        finalAvailCount,
+        finalWalletBalance,
+        finalPendingBalance,
+        userTotalDue,
+      });
+    }
+  }
+
+  activeOwedUsers.sort((a, b) => b.userTotalDue - a.userTotalDue);
+
+  if (activeOwedUsers.length === 0) {
+    return sendInstant(
+      adminChatId,
+      `💵 *${toStylishTitle("User Balances")}*\n` +
+        `━━━━━━━━━━━━━━━━━━━━\n` +
+        `বর্তমানে কোনো ইউজারের কাছে কোনো ডলার পাওনা নেই (*$0*)।`,
+      getKeyboardForChat(adminChatId),
+    );
+  }
+
+  let outText =
+    `💵 *${toStylishTitle("User Balances")}* (${activeOwedUsers.length})\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n` +
+    `• *Total Payable:* *${formatAmount(grandTotalOwed)}*\n` +
+    `• *Wallet:* *${formatAmount(grandWalletTotal)}*  ·  *Pending:* *${formatAmount(grandPendingTotal)}*\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n`;
+
+  const actionRows = [];
+
+  activeOwedUsers.forEach((u, idx) => {
+    const safeName = escapeMarkdownText(u.name);
+    outText +=
+      `\n${idx + 1}. 👤 *${safeName}* (\`${u.uid}\`)\n` +
+      `    💰 *Due:* *${formatAmount(u.userTotalDue)}*  (Wallet: *${formatAmount(u.finalWalletBalance)}* · Pending: *${formatAmount(u.finalPendingBalance)}*)\n` +
+      `    🔢 *Nos:* Avail *${u.finalAvailCount}* · Pending *${u.pendingCount}*\n`;
+
+    actionRows.push([
+      {
+        text: sanitizeButtonText(
+          `👤 ${u.name} (${formatAmount(u.userTotalDue)})`,
+        ),
+        callback_data: `usr_view_${u.uid}`,
+      },
+    ]);
+  });
+
+  if (outText.length > 3850) {
+    outText = `${outText.slice(0, 3800).trim()}\n\n_...তালিকা দীর্ঘ হওয়ায় প্রথম অংশ প্রদর্শিত হয়েছে।_`;
+  }
+
+  const markup =
+    actionRows.length > 0 && actionRows.length <= 35
+      ? { reply_markup: { inline_keyboard: actionRows } }
+      : getKeyboardForChat(adminChatId);
+
+  try {
+    return await sendInstant(adminChatId, outText.trim(), markup);
+  } catch (_) {
+    return bot.sendMessage(adminChatId, outText.replace(/[*_`]/g, "").trim(), {
+      reply_markup: markup.reply_markup,
+    });
+  }
+}
+
 async function setUserBlockStatus(targetUserId, shouldBlock) {
   const parsedId = Number(String(targetUserId).trim());
   if (!parsedId || isNaN(parsedId)) {
@@ -2542,7 +2740,6 @@ async function getAdminBalanceAccountingSummary(
     );
   }
 
-  // ইউজাররা বর্তমানে মোট কত ডলার পাবে (সব উইথড্র শেষ হলে 0 হয়ে যাবে)
   const currentUserTotalBalance =
     unwithdrawnApprovedCount > 0 || usersWalletTotal > 0
       ? Number(
@@ -2648,9 +2845,10 @@ async function sendAdminDashboardMenu(chatId) {
             { text: "📣 Broadcast", callback_data: "adm_broadcast" },
           ],
           [
+            { text: "💵 User Balances", callback_data: "adm_user_balances" },
             { text: "👤 User Info", callback_data: "adm_user_info" },
-            { text: "👥 All Users", callback_data: "adm_all_users" },
           ],
+          [{ text: "👥 All Users", callback_data: "adm_all_users" }],
         ],
       },
     },
@@ -3291,6 +3489,11 @@ bot.on("callback_query", async (query) => {
     if (Number(clickerChatId) !== Number(ADMIN_ID))
       return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
     await sendWithdrawRequestsList(ADMIN_ID, "REJECTED");
+    return bot.answerCallbackQuery(query.id);
+  } else if (data === "adm_user_balances") {
+    if (Number(clickerChatId) !== Number(ADMIN_ID))
+      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
+    await sendUserBalancesBreakdown(ADMIN_ID);
     return bot.answerCallbackQuery(query.id);
   } else if (data === "adm_user_info") {
     if (Number(clickerChatId) !== Number(ADMIN_ID))
