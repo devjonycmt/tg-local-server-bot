@@ -3098,32 +3098,62 @@ bot.on("callback_query", async (query) => {
     const currentSuccessCount = Number(userState?.success_count || 0);
     const pending26hInfo = await getPending26hInfo(targetUserId);
 
-    const sentUserMsg = await bot
-      .sendMessage(
-        targetUserId,
-        `╭───────────────╮\n` +
-          `  📱 *${toStylishTitle("Number Received")}*\n` +
-          `╰───────────────╯\n` +
-          `• *Number:* \`${numberVal}\`\n` +
-          `• *Status:* *Successfully Received*\n` +
-          `━━━━━━━━━━━━━━━━━━━━\n` +
-          `⚠️ *Please logout the account from your device and wait ${verifySeconds} seconds.*\n` +
-          `✅ *Your account will be verified automatically.*`,
-        {
-          parse_mode: "Markdown",
-          reply_markup: {
-            inline_keyboard: [
-              [
-                {
-                  text: `⏳ Wait ${verifySeconds}s`,
-                  callback_data: `chk_ver_${reportId}_${verifyReadyAtMs}`,
-                },
+    if (sentUserMsg?.message_id) {
+      const displayPrice =
+        earnedRate > 0 ? earnedRate : Number(matchedCountry?.new_rate) || 0;
+
+      setTimeout(async () => {
+        const freshState = await getUserState(targetUserId);
+        const prevNewBalance = Number(freshState?.new_balance || 0);
+        const updatedNewBalance = Number(
+          (prevNewBalance + displayPrice).toFixed(4),
+        );
+
+        await upsertUserState(targetUserId, {
+          new_balance: updatedNewBalance,
+        });
+
+        await bot
+          .editMessageReplyMarkup(
+            {
+              inline_keyboard: [
+                [
+                  {
+                    text: "✅ Account Verification Successful",
+                    callback_data: "ver_done_noop",
+                  },
+                ],
               ],
-            ],
-          },
-        },
-      )
-      .catch(() => null);
+            },
+            {
+              chat_id: targetUserId,
+              message_id: sentUserMsg.message_id,
+            },
+          )
+          .catch(() => {});
+
+        await bot
+          .sendMessage(
+            targetUserId,
+            `╭──────────────────────╮\n` +
+              `  ✅ *${toStylishTitle("Verified Successfully")}*\n` +
+              `╰──────────────────────╯\n` +
+              `📱 *Number:* \`${numberVal}\`\n` +
+              `━━━━━━━━━━━━━━━━━━━━━━\n` +
+              `📊 *Status:* *New Register*\n` +
+              `💰 *Price:* *${formatAmount(displayPrice)}*\n` +
+              `💳 *New Balance:* *${formatAmount(updatedNewBalance)}*\n` +
+              `━━━━━━━━━━━━━━━━━━━━━━\n` +
+              `_৪৮ ঘণ্টা রিপোর্ট চেকের পর চূড়ান্ত ব্যালেন্স ওয়ালেটে যুক্ত হবে।_`,
+            {
+              parse_mode: "Markdown",
+              reply_to_message_id: sentUserMsg.message_id,
+              ...getKeyboardForChat(targetUserId),
+            },
+          )
+          .catch(() => {});
+      }, verifySeconds * 1000);
+    }
 
     if (sentUserMsg?.message_id) {
       const displayPrice =
