@@ -1136,7 +1136,7 @@ async function manuallyApproveAllRemainingPending() {
   const { data: allPending, error } = await supabase
     .from("user_reports")
     .select("*")
-    .in("status", ["PENDING_26H", "PENDING", "DIGIT_RECEIVED"])
+    .eq("status", "PENDING_26H")
     .order("id", { ascending: true });
 
   if (error || !allPending || allPending.length === 0) {
@@ -1227,32 +1227,34 @@ async function manuallyApproveAllRemainingPending() {
 
     const userName =
       initialState?.full_name || rows[0]?.full_name || `User ${uid}`;
-    const reportLines = approvedList
-      .slice(0, 20)
-      .map(
-        (item, i) =>
-          `  ${i + 1}. 📱 \`${escapeMarkdownText(item.number)}\` · 🔢 \`${escapeMarkdownText(item.digit)}\` · *+${formatAmount(item.amount)}*`,
-      )
-      .join("\n");
-    const moreText =
-      approvedList.length > 20
-        ? `\n  _...এবং আরও ${approvedList.length - 20}টি নম্বর_`
-        : "";
+    if (approvedList.length > 0) {
+      const reportLines = approvedList
+        .slice(0, 20)
+        .map(
+          (item, i) =>
+            `  ${i + 1}. 📱 \`${escapeMarkdownText(item.number)}\` · 🔢 \`${escapeMarkdownText(item.digit)}\` · *+${formatAmount(item.amount)}*`,
+        )
+        .join("\n");
+      const moreText =
+        approvedList.length > 20
+          ? `\n  _...এবং আরও ${approvedList.length - 20}টি নম্বর_`
+          : "";
 
-    await sendInstant(
-      uid,
-      `🔔 *${toStylishTitle("Report Approved & Wallet Credited")}*\n` +
-        `━━━━━━━━━━━━━━━━━━━━\n` +
-        `হ্যালো *${escapeMarkdownText(userName)}*, আপনার পেন্ডিং রিপোর্টগুলো সফলভাবে অনুমোদিত হয়েছে:\n\n` +
-        `${reportLines}${moreText}\n\n` +
-        `━━━━━━━━━━━━━━━━━━━━\n` +
-        `• *Approved Count:* *+${approvedList.length}*\n` +
-        `• *Added to Wallet:* *+${formatAmount(userAdded)}*\n` +
-        `• *Remaining New Balance:* *${formatAmount(runningNewBalance)}*\n` +
-        `• *Wallet Balance:* *${formatAmount(runningWalletBalance)}*\n` +
-        `🕒 _${maturedTime.fullDateTime}_`,
-      getKeyboardForChat(uid),
-    ).catch(() => {});
+      await sendInstant(
+        uid,
+        `🔔 *${toStylishTitle("Report Approved & Wallet Credited")}*\n` +
+          `━━━━━━━━━━━━━━━━━━━━\n` +
+          `হ্যালো *${escapeMarkdownText(userName)}*, আপনার অনুমোদিত নম্বরগুলোর হিস্ট্রি:\n\n` +
+          `${reportLines}${moreText}\n\n` +
+          `━━━━━━━━━━━━━━━━━━━━\n` +
+          `• *Approved Count:* *+${approvedList.length}*\n` +
+          `• *Added to Wallet:* *+${formatAmount(userAdded)}*\n` +
+          `• *Remaining New Balance:* *${formatAmount(runningNewBalance)}*\n` +
+          `• *Wallet Balance:* *${formatAmount(runningWalletBalance)}*\n` +
+          `🕒 _${maturedTime.fullDateTime}_`,
+        getKeyboardForChat(uid),
+      ).catch(() => {});
+    }
 
     userSummaries.push({
       uid,
@@ -3033,8 +3035,11 @@ bot.on("callback_query", async (query) => {
       });
     }
 
+    const activePendingUsers = res.userSummaries.filter(
+      (u) => Number(u.count) > 0,
+    );
     const timeInfo = getDhakaTimeInfo();
-    const breakdownLines = res.userSummaries
+    const breakdownLines = activePendingUsers
       .slice(0, 15)
       .map(
         (u, idx) =>
@@ -3045,7 +3050,7 @@ bot.on("callback_query", async (query) => {
     const doneMsg =
       `⚡ *${toStylishTitle("All Remaining Success Completed")}*\n` +
       `━━━━━━━━━━━━━━━━━━━━\n` +
-      `• *Total Users Notified:* *${res.userCount}*\n` +
+      `• *Pending Users Approved:* *${activePendingUsers.length}*\n` +
       `• *Total Approved:* *+${res.totalApproved}* numbers\n` +
       `• *Total Wallet Credited:* *+${formatAmount(res.totalWalletAdded)}*\n` +
       `🕒 *Time:* _${timeInfo.fullDateTime}_\n\n` +
