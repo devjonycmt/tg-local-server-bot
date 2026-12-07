@@ -895,6 +895,7 @@ async function getPending26hInfo(chatId) {
   }
 
   const currentHoldHours = await getHoldHours();
+  const nowMs = Date.now();
   let activeCount = 0;
   let maxRemainingMs = 0;
 
@@ -3457,9 +3458,9 @@ bot.on("callback_query", async (query) => {
 
     bot.answerCallbackQuery(query.id);
   } else if (data.startsWith("digitsuccess_")) {
-    const [, reportIdStr, userIdStr] = data.split("_");
-    const reportId = Number(reportIdStr);
-    const targetUserId = Number(userIdStr);
+    const parts = data.split("_");
+    const reportId = Number(parts[1] || 0);
+    const targetUserId = Number(parts[2] || query.message.chat.id);
 
     const [
       report,
