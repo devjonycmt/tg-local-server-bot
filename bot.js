@@ -2405,6 +2405,7 @@ async function sendUserInfoCard(
     `👤 *${toStylishTitle("User Information")}*\n` +
     `━━━━━━━━━━━━━━━━━━━━\n` +
     `• *Name:* *${userName}*\n` +
+    `• *Username:* ${usernameDisplay}\n` +
     `• *User ID:* \`${parsedId}\`\n` +
     `• *Status:* *${statusText}*\n\n` +
     `📈 *${toStylishTitle("Counts & Balance")}*\n` +
