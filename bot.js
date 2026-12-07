@@ -987,6 +987,134 @@ async function manuallyApprovePendingReport(reportId) {
   };
 }
 
+// একটি ইউজারের সব (বা নির্বাচিত কয়েকটি) Pending রিপোর্ট একসাথে Final Success করে
+async function manuallyApproveUserBatch(targetUserId, limitCount = null) {
+  const uid = Number(targetUserId);
+  if (!uid || isNaN(uid)) {
+    return { ok: false, message: "সঠিক User ID পাওয়া যায়নি।" };
+  }
+
+  let query = supabase
+    .from("user_reports")
+    .select("*")
+    .eq("chat_id", uid)
+    .eq("status", "PENDING_26H")
+    .order("id", { ascending: true });
+
+  if (limitCount && Number(limitCount) > 0) {
+    query = query.limit(Number(limitCount));
+  }
+
+  const { data: pendingRows, error } = await query;
+  if (error || !pendingRows || pendingRows.length === 0) {
+    return {
+      ok: false,
+      message: "এই ইউজারের কোনো Pending নম্বর খুঁজে পাওয়া যায়নি।",
+    };
+  }
+
+  const [fallbackRate, countries, initialState] = await Promise.all([
+    getUserWorkRate(),
+    getAllCountries(false),
+    getUserState(uid),
+  ]);
+
+  const maturedTime = getDhakaTimeInfo();
+  let runningNewBalance = Number(initialState?.new_balance || 0);
+  let runningWalletBalance = Number(initialState?.wallet_balance || 0);
+  let runningSuccessCount = Number(initialState?.success_count || 0);
+  let runningWithdrawableCount = Number(initialState?.withdrawable_count || 0);
+  let totalTransferred = 0;
+  let approvedCount = 0;
+  const approvedNumbers = [];
+
+  for (const row of pendingRows) {
+    const matchedCountry =
+      countries.find((c) => Number(c.id) === Number(row.country_id)) ||
+      detectCountryFromNumber(row.report_number, countries).country;
+
+    const earnedRate =
+      Number(row.rate_earned) > 0
+        ? Number(row.rate_earned)
+        : getCountryRateForReport(matchedCountry, fallbackRate);
+
+    const transferAmount =
+      runningNewBalance > 0
+        ? Number(Math.min(runningNewBalance, earnedRate).toFixed(4))
+        : Number(earnedRate.toFixed(4));
+
+    runningNewBalance = Number(
+      Math.max(0, runningNewBalance - transferAmount).toFixed(4),
+    );
+    runningWalletBalance = Number(
+      (runningWalletBalance + transferAmount).toFixed(4),
+    );
+    runningSuccessCount += 1;
+    runningWithdrawableCount += 1;
+    totalTransferred = Number((totalTransferred + transferAmount).toFixed(4));
+    approvedCount += 1;
+    approvedNumbers.push(row.report_number || "N/A");
+
+    await updateReportById(row.id, {
+      status: "DIGIT_SUCCESS",
+      country_id: matchedCountry?.id || row.country_id || null,
+      country_name: matchedCountry?.country_name || row.country_name || null,
+      rate_earned: earnedRate,
+      report_date: row.report_date || maturedTime.reportDate,
+      report_month: row.report_month || maturedTime.reportMonth,
+      created_at_dhaka: row.created_at_dhaka || maturedTime.fullDateTime,
+    });
+  }
+
+  await upsertUserState(uid, {
+    step: "VERIFIED",
+    success_count: runningSuccessCount,
+    withdrawable_count: runningWithdrawableCount,
+    wallet_balance: runningWalletBalance,
+    new_balance: runningNewBalance,
+  });
+
+  const remainingPending = await getPending26hInfo(uid);
+  const previewNums = approvedNumbers
+    .slice(0, 8)
+    .map((n) => `\`${n}\``)
+    .join(", ");
+  const moreSuffix =
+    approvedNumbers.length > 8 ? ` +${approvedNumbers.length - 8} more` : "";
+
+  await sendInstant(
+    uid,
+    `✅ *${toStylishTitle("Batch Wallet Dollar Added")}*
+` +
+      `━━━━━━━━━━━━━━━━━━━━
+` +
+      `• *Approved Numbers:* *+${approvedCount}* (${previewNums}${moreSuffix})
+` +
+      `• *Total Added to Wallet:* *+${formatAmount(totalTransferred)}*
+` +
+      `• *Remaining New Balance:* *${formatAmount(runningNewBalance)}*
+` +
+      `• *Wallet Balance:* *${formatAmount(runningWalletBalance)}*
+` +
+      `• *Remaining Pending:* *${remainingPending.count}*
+
+` +
+      `রিপোর্ট চেকের পর New Balance থেকে *${formatAmount(totalTransferred)}* কেটে Wallet Balance-এ যুক্ত হয়েছে।`,
+    getKeyboardForChat(uid),
+  ).catch(() => {});
+
+  return {
+    ok: true,
+    approvedCount,
+    totalTransferred,
+    nextNewBalance: runningNewBalance,
+    nextWalletBalance: runningWalletBalance,
+    userName:
+      initialState?.full_name || pendingRows[0]?.full_name || `User ${uid}`,
+    uid,
+  };
+}
+
 // ইউজারের প্রকৃত Wallet Balance ও Withdrawable Count হিসাব করে (country rate অনুযায়ী)
 async function getUserWalletSummary(chatId, currentUserState = null) {
   await processMatured26hReports(chatId, true);
@@ -1418,26 +1546,58 @@ async function sendPendingNumbersList(adminChatId, searchQuery = null) {
     ]);
   }
 
-  pendingRows.forEach((row, idx) => {
-    const remStr = formatRemainingDuration(
-      getHoldExpiryMs(row, currentHoldHours) - nowMs,
-    );
-    const uName = row.full_name || `User ${row.chat_id}`;
-    outText +=
-      `${idx + 1}. 👤 *${uName}* (\`${row.chat_id}\`)\n` +
-      `    📱 \`${row.report_number || "N/A"}\` · 🔢 \`${row.digit_code || "-"}\` · 🕒 *${remStr}*\n`;
+  // ইউজার অনুযায়ী Pending নম্বর গ্রুপ করা হচ্ছে যাতে এক ক্লিকেই একাধিক/সব Success দেওয়া যায়
+  const groupedByUser = new Map();
+  for (const row of pendingRows) {
+    const uid = Number(row.chat_id);
+    if (!groupedByUser.has(uid)) {
+      groupedByUser.set(uid, {
+        uid,
+        name: row.full_name || `User ${uid}`,
+        rows: [],
+      });
+    }
+    groupedByUser.get(uid).rows.push(row);
+  }
 
-    inlineRows.push([
-      {
-        text: `✅ Success #${row.id} (${row.report_number || "N/A"})`,
-        callback_data: `manual_ok_${row.id}_${row.chat_id}`,
-      },
-      {
-        text: `🧊 Frozen #${row.id}`,
-        callback_data: `ask_freeze_${row.id}_${row.chat_id}`,
-      },
-    ]);
-  });
+  let globalIdx = 0;
+  for (const grp of groupedByUser.values()) {
+    outText += `\n👤 *${grp.name}* (\`${grp.uid}\`) · Pending: *${grp.rows.length}*\n`;
+
+    for (const row of grp.rows) {
+      globalIdx += 1;
+      const remStr = formatRemainingDuration(
+        getHoldExpiryMs(row, currentHoldHours) - nowMs,
+      );
+      outText += `  ${globalIdx}. 📱 \`${row.report_number || "N/A"}\` · 🔢 \`${row.digit_code || "-"}\` · 🕒 *${remStr}*\n`;
+    }
+
+    const userBatchBtns = [];
+    if (grp.rows.length >= 5) {
+      userBatchBtns.push({
+        text: `⚡ +5 Success (${grp.name.slice(0, 12)})`,
+        callback_data: `batch_ok_${grp.uid}_5`,
+      });
+    }
+    userBatchBtns.push({
+      text: `⚡ All ${grp.rows.length} Success (${grp.uid})`,
+      callback_data: `batch_ok_${grp.uid}_0`,
+    });
+    inlineRows.push(userBatchBtns);
+  }
+
+  // সিঙ্গেল নম্বর Frozen বা Individual Success দরকার হলে নিচে সংক্ষিপ্ত বাটন
+  const singleActionRows = pendingRows.slice(0, 12).map((row) => [
+    {
+      text: `✅ #${row.id} (${row.report_number || "N/A"})`,
+      callback_data: `manual_ok_${row.id}_${row.chat_id}`,
+    },
+    {
+      text: `🧊 Frozen #${row.id}`,
+      callback_data: `ask_freeze_${row.id}_${row.chat_id}`,
+    },
+  ]);
+  inlineRows.push(...singleActionRows);
 
   if (outText.length > 3800) {
     outText = `${outText.slice(0, 3750).trim()}\n\n_...তালিকা দীর্ঘ হওয়ায় প্রথম অংশ প্রদর্শিত হয়েছে। নির্দিষ্ট নম্বর খুঁজে পেতে 🔍 Search Number ব্যবহার করুন।_`;
@@ -2678,6 +2838,38 @@ bot.on("callback_query", async (query) => {
       return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
     await promptVerifySecondsInput(ADMIN_ID);
     return bot.answerCallbackQuery(query.id);
+  } else if (data.startsWith("batch_ok_")) {
+    if (Number(clickerChatId) !== Number(ADMIN_ID))
+      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
+    const [, , targetUidStr, limitStr] = data.split("_");
+    const limitVal = Number(limitStr) > 0 ? Number(limitStr) : null;
+    const res = await manuallyApproveUserBatch(Number(targetUidStr), limitVal);
+    if (!res.ok) {
+      return bot.answerCallbackQuery(query.id, {
+        text: res.message,
+        show_alert: true,
+      });
+    }
+    const timeInfo = getDhakaTimeInfo();
+    const doneMsg =
+      `⚡ *${toStylishTitle("Batch Final Success")}*\n` +
+      `━━━━━━━━━━━━━━━━━━━━\n` +
+      `👤 *User:* *${res.userName}* (\`${res.uid}\`)\n` +
+      `✅ *Approved:* *+${res.approvedCount}* numbers\n` +
+      `💵 *Added to Wallet:* *+${formatAmount(res.totalTransferred)}*\n` +
+      `💳 *New Balance:* *${formatAmount(res.nextNewBalance)}*\n` +
+      `💰 *Wallet Balance:* *${formatAmount(res.nextWalletBalance)}*\n` +
+      `🕒 *Time:* _${timeInfo.fullDateTime}_`;
+    await bot
+      .editMessageText(doneMsg, {
+        chat_id: ADMIN_ID,
+        message_id: query.message.message_id,
+        parse_mode: "Markdown",
+      })
+      .catch(() => sendInstant(ADMIN_ID, doneMsg, kb));
+    return bot.answerCallbackQuery(query.id, {
+      text: `${res.approvedCount}টি নম্বর Success করা হয়েছে`,
+    });
   } else if (data.startsWith("manual_ok_")) {
     if (Number(clickerChatId) !== Number(ADMIN_ID))
       return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
