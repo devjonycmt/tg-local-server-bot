@@ -433,7 +433,6 @@ function detectCountryFromNumber(phoneInput, countries = []) {
     { code: "971", names: ["uae", "dubai"] },
   ];
 
-  // প্রথমে DB-তে থাকা দেশের নাম বা কোডের সাথে মেলানোর চেষ্টা
   for (const c of countries) {
     const lowerName = String(c.country_name || "")
       .trim()
@@ -449,7 +448,6 @@ function detectCountryFromNumber(phoneInput, countries = []) {
     }
   }
 
-  // DB-তে নাম না মিললেও কোড অনুযায়ী খুঁজে দেখা
   for (const item of knownCodes) {
     if (digits.startsWith(item.code)) {
       const matchedDbCountry = countries.find((c) => {
@@ -514,7 +512,6 @@ function parseFlagAndCountry(rawInput) {
 }
 
 // Space দিয়ে Free, New, Spam ও Capacity নেয়
-// উদাহরণ: "0.23 0.25 0.15 1200"
 function parseRateNewSpamCapacity(rawInput) {
   const parts = String(rawInput || "")
     .trim()
@@ -961,7 +958,6 @@ async function manuallyApprovePendingReport(reportId) {
   const nextSuccessCount = Number(userState?.success_count || 0) + 1;
   const nextWithdrawableCount = Number(userState?.withdrawable_count || 0) + 1;
   const currentNewBalance = Number(userState?.new_balance || 0);
-  // যে পরিমাণ New Balance আছে তা থেকে deduct হবে (যদি new_balance না থাকে তবে earnedRate)
   const transferAmount =
     currentNewBalance > 0
       ? Number(Math.min(currentNewBalance, earnedRate).toFixed(4))
@@ -1388,7 +1384,6 @@ async function handleDirectReportSubmission(
 ) {
   const inputDigits = normalizePhoneDigits(cleanNumber);
 
-  // আগে থেকেই একই নম্বর জমা দেওয়া আছে কি না চেক
   const { data: existingReports, error: dupErr } = await supabase
     .from("user_reports")
     .select("id, report_number, status")
@@ -1455,7 +1450,6 @@ async function handleDirectReportSubmission(
     );
   }
 
-  // Capacity 1 কমানো হচ্ছে
   const nextCap = Math.max(0, currentCap - 1);
   const { error: capErr } = await supabase
     .from("country_capacities")
@@ -2464,6 +2458,7 @@ async function setUserBlockStatus(targetUserId, shouldBlock) {
   }
 }
 
+// বর্তমানে ইউজাররা মোট কত ডলার পাবে (Withdraw করলে বা Success হলে সাথে সাথে কমে যাবে; সবার শেষ হলে 0 হবে)
 async function getAdminBalanceAccountingSummary(
   fallbackRate = 0,
   countries = [],
@@ -2477,7 +2472,7 @@ async function getAdminBalanceAccountingSummary(
     supabase.from("withdrawals").select("id, amount, status"),
     supabase
       .from("name_verifications")
-      .select("chat_id, wallet_balance, new_balance"),
+      .select("chat_id, wallet_balance, withdrawable_count, new_balance"),
   ]);
 
   const reports = reportsRes.error ? [] : reportsRes.data || [];
@@ -2492,7 +2487,6 @@ async function getAdminBalanceAccountingSummary(
     return getCountryRateForReport(matchedCountry, fallbackRate);
   };
 
-  // উইথড্রয়াল স্ট্যাটাস ম্যাপ (যাতে Rejected উইথড্রয়ের রিপোর্ট বাদ না পড়ে)
   const withdrawalStatusMap = new Map();
   let withdrawPendingBalance = 0;
   let withdrawPendingCount = 0;
@@ -2524,7 +2518,6 @@ async function getAdminBalanceAccountingSummary(
     if (r.status === "DIGIT_SUCCESS") {
       const wdId = r.withdrawal_id ? Number(r.withdrawal_id) : null;
       const wdStatus = wdId ? withdrawalStatusMap.get(wdId) : null;
-      // যেগুলো এখনো উইথড্র রিকোয়েস্টে যায়নি (অথবা উইথড্র রিজেক্ট হয়ে ফেরত এসেছে), শুধু সেগুলোই Total Approved Balance-এ থাকবে
       if (!wdId || wdStatus === "REJECTED") {
         unwithdrawnApprovedCount += 1;
         unwithdrawnApprovedBalance = Number(
@@ -2532,7 +2525,6 @@ async function getAdminBalanceAccountingSummary(
         );
       }
     } else if (r.status === "PENDING_26H") {
-      // অ্যাডমিন এখনো যেগুলো Final Success করেননি
       pendingCount += 1;
       pendingBalance = Number((pendingBalance + getRowAmount(r)).toFixed(4));
     }
@@ -2542,27 +2534,28 @@ async function getAdminBalanceAccountingSummary(
   let usersNewBalTotal = 0;
   for (const u of users) {
     if (Number(u.chat_id) === Number(ADMIN_ID)) continue;
-    usersWalletTotal = Number(
-      (usersWalletTotal + (Number(u.wallet_balance) || 0)).toFixed(4),
-    );
+    const availCnt = Number(u.withdrawable_count) || 0;
+    const wBal = availCnt > 0 ? Number(u.wallet_balance) || 0 : 0;
+    usersWalletTotal = Number((usersWalletTotal + wBal).toFixed(4));
     usersNewBalTotal = Number(
       (usersNewBalTotal + (Number(u.new_balance) || 0)).toFixed(4),
     );
   }
 
-  // যেগুলো উইথড্র দেওয়া হয়নি (ইউজারদের বর্তমান wallet_balance অথবা unwithdrawn DIGIT_SUCCESS রিপোর্ট)
-  const effectiveApprovedBalance = Math.max(
-    unwithdrawnApprovedBalance,
-    usersWalletTotal,
-  );
+  // ইউজাররা বর্তমানে মোট কত ডলার পাবে (সব উইথড্র শেষ হলে 0 হয়ে যাবে)
+  const currentUserTotalBalance =
+    unwithdrawnApprovedCount > 0 || usersWalletTotal > 0
+      ? Number(
+          Math.max(unwithdrawnApprovedBalance, usersWalletTotal).toFixed(4),
+        )
+      : 0;
 
-  // অ্যাডমিন এখনো Final Success করেননি এমন ব্যালেন্স (PENDING_26H রিপোর্ট অথবা users new_balance)
   const effectivePendingBalance =
-    pendingCount > 0 ? pendingBalance : usersNewBalTotal;
+    pendingCount > 0 ? Number(pendingBalance.toFixed(4)) : usersNewBalTotal;
 
   return {
-    approvedBalance: effectiveApprovedBalance,
-    approvedCount: unwithdrawnApprovedCount,
+    currentUserTotalBalance,
+    currentUserCount: unwithdrawnApprovedCount,
     pendingBalance: effectivePendingBalance,
     pendingCount,
     withdrawPendingBalance,
@@ -2610,7 +2603,7 @@ async function sendAdminDashboardMenu(chatId) {
     `📊 *${toStylishTitle("Admin Dashboard")}*\n` +
       `━━━━━━━━━━━━━━━━━━━━\n` +
       `💰 *${toStylishTitle("Balance Accounting")}*\n` +
-      `• *Total Approved Balance:* *${formatAmount(accounting.approvedBalance)}* (*${accounting.approvedCount}* nos)\n` +
+      `• *Current User Total Balance:* *${formatAmount(accounting.currentUserTotalBalance)}* (*${accounting.currentUserCount}* nos)\n` +
       `• *Pending Balance:* *${formatAmount(accounting.pendingBalance)}* (*${accounting.pendingCount}* nos)\n` +
       `• *Withdraw Pending Balance:* *${formatAmount(accounting.withdrawPendingBalance)}* (*${accounting.withdrawPendingCount}* req)\n` +
       `• *Withdraw Success Balance:* *${formatAmount(accounting.withdrawSuccessBalance)}* (*${accounting.withdrawSuccessCount}* req)\n` +
@@ -3955,7 +3948,11 @@ bot.on("callback_query", async (query) => {
     const userState = await getUserState(wdRecord.chat_id);
     const remainingWallet = Math.max(
       0,
-      Number(userState?.wallet_balance || 0) - Number(wdRecord.amount || 0),
+      Number(
+        (
+          Number(userState?.wallet_balance || 0) - Number(wdRecord.amount || 0)
+        ).toFixed(4),
+      ),
     );
 
     await Promise.all([
@@ -4004,8 +4001,11 @@ bot.on("callback_query", async (query) => {
       Number(wdRecord.count_used || 0);
     const restoredSuccessCount =
       Number(userState?.success_count || 0) + Number(wdRecord.count_used || 0);
-    const restoredWallet =
-      Number(userState?.wallet_balance || 0) + Number(wdRecord.amount || 0);
+    const restoredWallet = Number(
+      (
+        Number(userState?.wallet_balance || 0) + Number(wdRecord.amount || 0)
+      ).toFixed(4),
+    );
 
     await Promise.all([
       supabase
