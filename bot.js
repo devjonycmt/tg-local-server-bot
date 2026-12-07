@@ -20,6 +20,7 @@ if (!token || !ADMIN_ID || !SUPABASE_URL || !SUPABASE_KEY) {
 
 const DEFAULT_HOLD_HOURS = 48;
 const DEFAULT_VERIFY_SECONDS = 600;
+
 let inMemoryHoldHours = DEFAULT_HOLD_HOURS;
 let inMemoryVerifySeconds = DEFAULT_VERIFY_SECONDS;
 let cachedWorkRate = null;
@@ -481,6 +482,56 @@ function getCountryRateForReport(country, fallbackRate = 0) {
   return Number(fallbackRate) || 0;
 }
 
+// নম্বর Reject হলে ওই দেশের Capacity +1 ফেরত দেয়
+async function restoreCountryCapacityForReport(report) {
+  if (!report) return null;
+
+  const countries = await getAllCountries(false);
+  let targetCountry = null;
+
+  if (report.country_id) {
+    targetCountry =
+      countries.find((c) => Number(c.id) === Number(report.country_id)) || null;
+  }
+  if (!targetCountry && report.country_name) {
+    const cleanName = String(report.country_name).trim().toLowerCase();
+    targetCountry =
+      countries.find(
+        (c) =>
+          String(c.country_name || "")
+            .trim()
+            .toLowerCase() === cleanName,
+      ) || null;
+  }
+  if (!targetCountry && report.report_number) {
+    targetCountry =
+      detectCountryFromNumber(report.report_number, countries).country || null;
+  }
+
+  if (!targetCountry) return null;
+
+  const currentCap = Number(targetCountry.total_capacity) || 0;
+  const restoredCap = currentCap + 1;
+
+  const { error } = await supabase
+    .from("country_capacities")
+    .update({
+      total_capacity: restoredCap,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", targetCountry.id);
+
+  if (error) {
+    console.error("Capacity Restore Error:", error);
+    return null;
+  }
+
+  return {
+    ...targetCountry,
+    total_capacity: restoredCap,
+  };
+}
+
 // শুধু Flag ও Country Name আলাদা করে নেয় (যেমন: "🇨🇳 China")
 function parseFlagAndCountry(rawInput) {
   const trimmed = String(rawInput || "").trim();
@@ -637,23 +688,6 @@ async function sendCountryButtonsList(adminChatId) {
     {
       reply_markup: { inline_keyboard: buttons },
     },
-  );
-}
-
-function isUserBlocked(userState) {
-  if (!userState) return false;
-  return userState.step === "BLOCKED" || userState.is_blocked === true;
-}
-
-function sendBlockedWarning(chatId) {
-  return sendInstant(
-    chatId,
-    `🚫 *${toStylishTitle("Account Access Restricted")}*\n` +
-      `━━━━━━━━━━━━━━━━━━━━\n` +
-      `আপনার অ্যাকাউন্টটি সাময়িকভাবে সীমিত করা হয়েছে।\n` +
-      `• *Report Status:* Restricted\n` +
-      `• *Support:* প্রয়োজনীয় সহায়তার জন্য অ্যাডমিনের সাথে যোগাযোগ করুন।`,
-    getKeyboardForChat(chatId),
   );
 }
 
@@ -1370,7 +1404,7 @@ async function createUserReport(
   return data;
 }
 
-// সরাসরি মেসেজে নম্বর পাঠালে Duplicate Check + Country + Capacity চেক করে রিপোর্ট গ্রহণ করে
+// সরাসরি মেসেজে নম্বর পাঠালে Rejected Number Check (2nd time forbidden) + Duplicate Check + Country + Capacity চেক করে রিপোর্ট গ্রহণ করে
 async function handleDirectReportSubmission(
   chatId,
   cleanNumber,
@@ -1379,10 +1413,9 @@ async function handleDirectReportSubmission(
 ) {
   const inputDigits = normalizePhoneDigits(cleanNumber);
 
-  const { data: existingReports, error: dupErr } = await supabase
+  const { data: allExistingReports, error: dupErr } = await supabase
     .from("user_reports")
-    .select("id, report_number, status")
-    .neq("status", "NUMBER_REJECTED");
+    .select("id, report_number, status");
 
   if (dupErr) {
     console.error("Duplicate Number Check Error:", dupErr);
@@ -1393,7 +1426,7 @@ async function handleDirectReportSubmission(
     );
   }
 
-  const isDuplicate = (existingReports || []).some((r) => {
+  const matchingRows = (allExistingReports || []).filter((r) => {
     const existingDigits = normalizePhoneDigits(r.report_number || "");
     return (
       (inputDigits && existingDigits && existingDigits === inputDigits) ||
@@ -1401,7 +1434,26 @@ async function handleDirectReportSubmission(
     );
   });
 
-  if (isDuplicate) {
+  // একবার Reject খাওয়া নম্বর ২য় বার দেওয়া যাবে না
+  const wasRejectedBefore = matchingRows.some(
+    (r) =>
+      r.status === "NUMBER_REJECTED" ||
+      r.status === "DIGIT_REJECTED" ||
+      r.status === "REJECTED",
+  );
+
+  if (wasRejectedBefore) {
+    return sendInstant(
+      chatId,
+      `🚫 *${toStylishTitle("Rejected Number Not Allowed")}*\n` +
+        `━━━━━━━━━━━━━━━━━━━━\n` +
+        `📱 *Number:* \`${cleanNumber}\`\n` +
+        `_এই নম্বরটি আগে **Reject** হয়েছে। যে নম্বর একবার Reject খায়, তা দ্বিতীয়বার দেওয়া যাবে না।_`,
+      kb,
+    );
+  }
+
+  if (matchingRows.length > 0) {
     return sendInstant(
       chatId,
       `⚠️ *${toStylishTitle("Duplicate Number")}*\n` +
@@ -2342,10 +2394,8 @@ async function sendUserInfoCard(
     .filter((w) => w.status === "SUCCESS")
     .reduce((sum, w) => sum + (Number(w.amount) || 0), 0);
 
-  const blocked = isUserBlocked(userState);
-  const statusText = blocked
-    ? "🚫 RESTRICTED"
-    : userState?.step === "VERIFIED"
+  const statusText =
+    userState?.step === "VERIFIED"
       ? "✅ VERIFIED"
       : userState?.step || "UNKNOWN";
   const userName = userState?.full_name || "Unknown / Not Registered";
@@ -2371,10 +2421,6 @@ async function sendUserInfoCard(
   const actionButtons = {
     reply_markup: {
       inline_keyboard: [
-        [
-          { text: "🚫 Block User", callback_data: `usr_block_${parsedId}` },
-          { text: "✅ Unblock User", callback_data: `usr_unblock_${parsedId}` },
-        ],
         [
           { text: "👥 All Verified Users", callback_data: "adm_all_users" },
           { text: "🔍 Check Another ID", callback_data: "adm_user_info" },
@@ -2595,64 +2641,6 @@ async function sendUserBalancesBreakdown(adminChatId) {
     return bot.sendMessage(adminChatId, outText.replace(/[*_`]/g, "").trim(), {
       reply_markup: markup.reply_markup,
     });
-  }
-}
-
-async function setUserBlockStatus(targetUserId, shouldBlock) {
-  const parsedId = Number(String(targetUserId).trim());
-  if (!parsedId || isNaN(parsedId)) {
-    return {
-      ok: false,
-      message: "❌ অনুগ্রহ করে সঠিক সংখ্যায় User ID প্রদান করুন।",
-    };
-  }
-  if (Number(parsedId) === Number(ADMIN_ID)) {
-    return { ok: false, message: "⚠️ অ্যাডমিন অ্যাকাউন্ট সীমিত করা যাবে না।" };
-  }
-
-  const existing = await getUserState(parsedId);
-  const targetName = existing?.full_name || `User ${parsedId}`;
-
-  if (shouldBlock) {
-    await upsertUserState(parsedId, {
-      full_name: targetName,
-      step: "BLOCKED",
-      is_blocked: true,
-    });
-
-    bot
-      .sendMessage(
-        parsedId,
-        `🚫 *${toStylishTitle("Account Status Notice")}*\n━━━━━━━━━━━━━━━━━━━━\nপ্রশাসনিক নীতিমালার কারণে আপনার অ্যাকাউন্টটি সাময়িকভাবে সীমিত করা হয়েছে। বর্তমানে আপনি নতুন রিপোর্ট জমা দিতে পারবেন না।`,
-        { parse_mode: "Markdown", ...getKeyboardForChat(parsedId) },
-      )
-      .catch(() => {});
-
-    return {
-      ok: true,
-      targetId: parsedId,
-      message: `🚫 *${toStylishTitle("Account Restricted")}*\n━━━━━━━━━━━━━━━━━━━━\n• *Name:* *${targetName}*\n• *User ID:* \`${parsedId}\`\n• *Status:* *RESTRICTED*`,
-    };
-  } else {
-    await upsertUserState(parsedId, {
-      full_name: targetName,
-      step: "VERIFIED",
-      is_blocked: false,
-    });
-
-    bot
-      .sendMessage(
-        parsedId,
-        `✅ *${toStylishTitle("Account Restored")}*\n━━━━━━━━━━━━━━━━━━━━\nআপনার অ্যাকাউন্টটি পুনরায় সক্রিয় করা হয়েছে। আপনি এখন স্বাভাবিকভাবে বটের সকল সেবা ব্যবহার করতে পারবেন।`,
-        { parse_mode: "Markdown", ...getKeyboardForChat(parsedId) },
-      )
-      .catch(() => {});
-
-    return {
-      ok: true,
-      targetId: parsedId,
-      message: `✅ *${toStylishTitle("Account Restored")}*\n━━━━━━━━━━━━━━━━━━━━\n• *Name:* *${targetName}*\n• *User ID:* \`${parsedId}\`\n• *Status:* *VERIFIED*`,
-    };
   }
 }
 
@@ -3009,40 +2997,10 @@ async function promptUserInfoLookup(chatId) {
 
 // /capacity command
 bot.onText(/^\/capacity(?:@[\w_]+)?(?:\s|$)/i, async (msg) => {
-  const chatId = msg.chat.id;
-  const userState = await getUserState(chatId);
-  if (isUserBlocked(userState)) return sendBlockedWarning(chatId);
-
-  return sendCountryCapacityOverview(chatId);
+  return sendCountryCapacityOverview(msg.chat.id);
 });
 
 // Commands
-bot.onText(/\/block(?:\s+(\d+))?/, async (msg, match) => {
-  const chatId = msg.chat.id;
-  if (Number(chatId) !== Number(ADMIN_ID)) return;
-  if (!match?.[1])
-    return sendInstant(
-      chatId,
-      "ব্যবহার: `/block <user_id>`",
-      getKeyboardForChat(chatId),
-    );
-  const res = await setUserBlockStatus(match[1], true);
-  return sendInstant(chatId, res.message, getKeyboardForChat(chatId));
-});
-
-bot.onText(/\/unblock(?:\s+(\d+))?/, async (msg, match) => {
-  const chatId = msg.chat.id;
-  if (Number(chatId) !== Number(ADMIN_ID)) return;
-  if (!match?.[1])
-    return sendInstant(
-      chatId,
-      "ব্যবহার: `/unblock <user_id>`",
-      getKeyboardForChat(chatId),
-    );
-  const res = await setUserBlockStatus(match[1], false);
-  return sendInstant(chatId, res.message, getKeyboardForChat(chatId));
-});
-
 bot.onText(/\/broadcast(?:\s+([\s\S]+))?/, async (msg, match) => {
   const chatId = msg.chat.id;
   if (Number(chatId) !== Number(ADMIN_ID)) return;
@@ -3062,10 +3020,6 @@ bot.onText(/\/start/, async (msg) => {
   const tgName = getTelegramFullName(msg.from);
   const existingUser = await getUserState(chatId);
   const kb = getKeyboardForChat(chatId);
-
-  if (isUserBlocked(existingUser)) {
-    return sendBlockedWarning(chatId);
-  }
 
   if (Number(chatId) === Number(ADMIN_ID)) {
     const [currentHoldHours, currentVerifySec, todayCounts] = await Promise.all(
@@ -3218,15 +3172,6 @@ bot.on("callback_query", async (query) => {
     return bot.answerCallbackQuery(query.id, {
       text: "✅ Account Verification Successful",
     });
-  }
-
-  const clickerState = await getUserState(clickerChatId);
-  if (isUserBlocked(clickerState)) {
-    await bot.answerCallbackQuery(query.id, {
-      text: "আপনার অ্যাকাউন্টটি বর্তমানে সীমিত রয়েছে।",
-      show_alert: true,
-    });
-    return sendBlockedWarning(clickerChatId);
   }
 
   // Country & Capacity Callbacks
@@ -3511,34 +3456,6 @@ bot.on("callback_query", async (query) => {
     const targetId = Number(data.split("_")[2]);
     await sendUserInfoCard(ADMIN_ID, targetId);
     return bot.answerCallbackQuery(query.id);
-  } else if (data.startsWith("usr_block_")) {
-    if (Number(clickerChatId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
-    const targetId = Number(data.split("_")[2]);
-    const res = await setUserBlockStatus(targetId, true);
-    if (!res.ok)
-      return bot.answerCallbackQuery(query.id, {
-        text: res.message,
-        show_alert: true,
-      });
-    await sendUserInfoCard(ADMIN_ID, targetId, query.message.message_id).catch(
-      () => {},
-    );
-    return bot.answerCallbackQuery(query.id, { text: "User সীমিত করা হয়েছে" });
-  } else if (data.startsWith("usr_unblock_")) {
-    if (Number(clickerChatId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
-    const targetId = Number(data.split("_")[2]);
-    const res = await setUserBlockStatus(targetId, false);
-    if (!res.ok)
-      return bot.answerCallbackQuery(query.id, {
-        text: res.message,
-        show_alert: true,
-      });
-    await sendUserInfoCard(ADMIN_ID, targetId, query.message.message_id).catch(
-      () => {},
-    );
-    return bot.answerCallbackQuery(query.id, { text: "User সক্রিয় করা হয়েছে" });
   } else if (data === "search_pending_num") {
     if (Number(clickerChatId) !== Number(ADMIN_ID)) {
       return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
@@ -3724,31 +3641,49 @@ bot.on("callback_query", async (query) => {
       getReportById(reportId),
       getUserState(targetUserId),
     ]);
+
+    if (report?.status === "NUMBER_REJECTED") {
+      return bot.answerCallbackQuery(query.id, {
+        text: "এই নম্বরটি ইতিমধ্যেই Reject করা হয়েছে।",
+      });
+    }
+
+    const effectiveUserId = Number(report?.chat_id || targetUserId);
     const targetTgName =
-      report?.full_name || userState?.full_name || `User ${targetUserId}`;
+      report?.full_name || userState?.full_name || `User ${effectiveUserId}`;
     const reportNumber = report?.report_number || "N/A";
 
-    await Promise.all([
+    const [, , restoredCountry] = await Promise.all([
       updateReportById(reportId, { status: "NUMBER_REJECTED" }),
-      upsertUserState(targetUserId, {
+      upsertUserState(effectiveUserId, {
         step: "VERIFIED",
         active_report_id: null,
         active_report_number: null,
       }),
+      restoreCountryCapacityForReport(report),
     ]);
 
-    bot.sendMessage(
-      targetUserId,
-      `❌ *${toStylishTitle("Number Not Accepted")}*\n━━━━━━━━━━━━━━━━━━━━\nআপনার জমা দেওয়া নম্বর (\`${reportNumber}\`) গ্রহণ করা যায়নি। অনুগ্রহ করে পরবর্তী কাজের জন্য এগিয়ে যান।`,
-      { parse_mode: "Markdown", ...getKeyboardForChat(targetUserId) },
-    );
+    const restoredLine = restoredCountry
+      ? `📦 *Capacity Restored:* ${restoredCountry.flag || "🌍"} *${restoredCountry.country_name}* (+1 → *${restoredCountry.total_capacity}*)\n`
+      : "";
+
+    bot
+      .sendMessage(
+        effectiveUserId,
+        `❌ *${toStylishTitle("Number Not Accepted")}*\n` +
+          `━━━━━━━━━━━━━━━━━━━━\n` +
+          `আপনার জমা দেওয়া নম্বর (\`${reportNumber}\`) গ্রহণ করা যায়নি এবং এই নম্বরটি আর দ্বিতীয়বার দেওয়া যাবে না।`,
+        { parse_mode: "Markdown", ...getKeyboardForChat(effectiveUserId) },
+      )
+      .catch(() => {});
 
     bot.editMessageText(
       `🚫 *${toStylishTitle("Number Rejected")}*\n` +
         `━━━━━━━━━━━━━━━━━━━━\n` +
         `🆔 *Report ID:* \`${reportId}\`\n` +
         `👤 *Name:* *${targetTgName}*\n` +
-        `🆔 *TG ID:* \`${targetUserId}\`` +
+        `🆔 *TG ID:* \`${effectiveUserId}\`\n` +
+        `${restoredLine}` +
         `${highlightNumberBlock(reportNumber)}`,
       {
         chat_id: ADMIN_ID,
@@ -3757,7 +3692,11 @@ bot.on("callback_query", async (query) => {
       },
     );
 
-    bot.answerCallbackQuery(query.id);
+    bot.answerCallbackQuery(query.id, {
+      text: restoredCountry
+        ? `Rejected & ${restoredCountry.country_name} Capacity +1`
+        : "Number Rejected",
+    });
   } else if (data.startsWith("digitsuccess_")) {
     const parts = data.split("_");
     const reportId = Number(parts[1] || 0);
@@ -4261,10 +4200,6 @@ bot.on("message", async (msg) => {
   const currentState = await getUserState(chatId);
   const tgName = getTelegramFullName(msg.from);
   const kb = getKeyboardForChat(chatId);
-
-  if (isUserBlocked(currentState)) {
-    return sendBlockedWarning(chatId);
-  }
 
   if (text === "🌍 Capacity") {
     return sendCountryCapacityOverview(chatId);
