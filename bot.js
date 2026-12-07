@@ -2374,6 +2374,14 @@ async function sendUserInfoCard(
       .eq("chat_id", parsedId),
   ]);
 
+  let liveUsername = "";
+  try {
+    const tgChat = await bot.getChat(parsedId);
+    if (tgChat?.username) {
+      liveUsername = `@${tgChat.username}`;
+    }
+  } catch (_) {}
+
   const availCount = walletSummary.availCount;
   const balance = walletSummary.walletBalance;
   const userReports = reportsRes.data || [];
@@ -2401,7 +2409,8 @@ async function sendUserInfoCard(
       : userState?.step || "UNKNOWN";
   const userName = userState?.full_name || "Unknown / Not Registered";
   const rawUsername = String(
-    userState?.username ||
+    liveUsername ||
+      userState?.username ||
       userWithdraws.find((w) => w.username && w.username !== "Not set")
         ?.username ||
       "",
