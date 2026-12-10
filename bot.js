@@ -1881,6 +1881,10 @@ async function sendFreezeConfirmationPrompt(
   return sendInstant(adminChatId, confirmText, confirmKeyboard);
 }
 
+function escapeUnderscoresForMarkdown(str) {
+  return String(str ?? "").replace(/_/g, "\\_");
+}
+
 async function executeBroadcastPayload(adminChatId, msg) {
   const isForwarded = Boolean(
     msg.forward_date || msg.forward_from || msg.forward_from_chat,
@@ -1936,18 +1940,20 @@ async function executeBroadcastPayload(adminChatId, msg) {
     `📣 *${toStylishTitle("Broadcasting")}* (${uniqueChatIds.length} users)...`,
   );
 
+  const safeBroadcastText = escapeUnderscoresForMarkdown(rawText);
   const bestPhotoFileId = hasPhoto
     ? msg.photo[msg.photo.length - 1].file_id
     : null;
+
   const formattedTextCard =
     `📢 *${toStylishTitle("Official Announcement")}*\n` +
     `━━━━━━━━━━━━━━━━━━━━\n` +
-    `${rawText}\n\n` +
+    `${safeBroadcastText}\n\n` +
     `━━━━━━━━━━━━━━━━━━━━\n` +
     `🕒 _${timeInfo.fullDateTime}_`;
 
-  const formattedPhotoCaption = rawText
-    ? `📢 *${toStylishTitle("Official Announcement")}*\n━━━━━━━━━━━━━━━━━━━━\n${rawText}\n\n🕒 _${timeInfo.fullDateTime}_`
+  const formattedPhotoCaption = safeBroadcastText
+    ? `📢 *${toStylishTitle("Official Announcement")}*\n━━━━━━━━━━━━━━━━━━━━\n${safeBroadcastText}\n\n🕒 _${timeInfo.fullDateTime}_`
     : `📢 *${toStylishTitle("Official Announcement")}*\n━━━━━━━━━━━━━━━━━━━━\n🕒 _${timeInfo.fullDateTime}_`;
 
   let deliveredCount = 0;
@@ -1989,10 +1995,10 @@ async function executeBroadcastPayload(adminChatId, msg) {
     }
   }
 
-  const previewText = isForwarded
+  const safePreviewText = isForwarded
     ? "[Forwarded Message]"
-    : rawText
-      ? `${rawText.slice(0, 450)}${rawText.length > 450 ? "..." : ""}`
+    : safeBroadcastText
+      ? `${safeBroadcastText.slice(0, 700)}${safeBroadcastText.length > 700 ? "..." : ""}`
       : "[Photo Only]";
 
   const reportText =
@@ -2004,7 +2010,7 @@ async function executeBroadcastPayload(adminChatId, msg) {
     `• *❌ Failed / Inactive:* *${failedCount}* users\n` +
     `• *🕒 Sent At:* _${timeInfo.fullDateTime}_\n\n` +
     `📝 *${toStylishTitle("Message Preview")}*\n` +
-    `> ${previewText}`;
+    `${safePreviewText}`;
 
   try {
     await bot.editMessageText(reportText, {
@@ -2017,7 +2023,6 @@ async function executeBroadcastPayload(adminChatId, msg) {
     await sendInstant(adminChatId, reportText, getKeyboardForChat(adminChatId));
   }
 }
-
 async function promptBroadcastInput(adminChatId) {
   await upsertUserState(adminChatId, {
     step: "ADMIN_AWAITING_BROADCAST_MSG",
