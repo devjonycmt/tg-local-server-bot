@@ -3152,9 +3152,6 @@ bot.onText(/\/(admin|panel)/, async (msg) => {
 bot.onText(/\/start/, async (msg) => {
   const chatId = msg.chat.id;
   const tgName = getTelegramFullName(msg.from);
-  const usernameDisplay = msg.from?.username
-    ? `@${msg.from.username}`
-    : "Not set";
   const existingUser = await getUserState(chatId);
   const kb = getKeyboardForChat(chatId);
 
@@ -3194,87 +3191,36 @@ bot.onText(/\/start/, async (msg) => {
     return sendForceJoinPrompt(chatId, joinCheck.missing);
   }
 
-  if (
-    existingUser &&
-    [
-      "VERIFIED",
-      "AWAITING_REPORT_NUMBER",
-      "AWAITING_SECRET_DIGIT",
-      "AWAITING_BINANCE_ID",
-    ].includes(existingUser.step)
-  ) {
-    const displayName = existingUser.full_name || tgName;
-    const count = existingUser.success_count || 0;
-    const [pending26h, walletSummary] = await Promise.all([
-      getPending26hInfo(chatId),
-      getUserWalletSummary(chatId, existingUser),
-    ]);
-
-    upsertUserState(chatId, {
-      full_name: displayName,
-      username: msg.from?.username
-        ? `@${msg.from.username}`
-        : existingUser.username || null,
-      step: "VERIFIED",
-    }).catch(() => {});
-
-    return sendInstant(
-      chatId,
-      `✨ *${toStylishTitle("Welcome Back")}*, *${escapeMarkdownText(displayName)}*\n` +
-        `━━━━━━━━━━━━━━━━━━━━\n` +
-        `🟢 *Account:* *Verified Member*\n` +
-        `🏆 *Success Count:* *${count}*\n` +
-        `⏳ *Pending Count:* *${pending26h.count}*\n` +
-        `💰 *Wallet Balance:* *${formatAmount(walletSummary.walletBalance)}*\n` +
-        `━━━━━━━━━━━━━━━━━━━━\n` +
-        `_রিপোর্ট জমা দিতে সরাসরি Number লিখে পাঠান।_\n` +
-        `🤝 _Thank you for working with NEXA TG SELL!_`,
-      kb,
-    );
-  }
-
-  if (existingUser && existingUser.step === "PENDING_VERIFY") {
-    return sendInstant(
-      chatId,
-      `⏳ *${toStylishTitle("Verification Pending")}*\n` +
-        `━━━━━━━━━━━━━━━━━━━━\n` +
-        `🟡 *Status:* *Under Review*\n` +
-        `*${escapeMarkdownText(tgName)}*, আপনার অ্যাকাউন্ট ভেরিফিকেশন অনুরোধটি পর্যালোচনাধীন রয়েছে। অনুগ্রহ করে অপেক্ষা করুন।\n` +
-        `━━━━━━━━━━━━━━━━━━━━\n` +
-        `🙏 _Thank you for your patience._`,
-    );
-  }
+  const displayName = existingUser?.full_name || tgName;
+  const count = existingUser?.success_count || 0;
+  const [pending26h, walletSummary] = await Promise.all([
+    getPending26hInfo(chatId),
+    getUserWalletSummary(chatId, existingUser),
+  ]);
 
   await upsertUserState(chatId, {
-    full_name: tgName,
-    username: msg.from?.username ? `@${msg.from.username}` : null,
-    step: "PENDING_VERIFY",
-    success_count: 0,
-    withdrawable_count: 0,
-    wallet_balance: 0,
+    full_name: displayName,
+    username: msg.from?.username
+      ? `@${msg.from.username}`
+      : existingUser?.username || null,
+    step: "VERIFIED",
+    success_count: existingUser?.success_count || 0,
+    withdrawable_count: existingUser?.withdrawable_count || 0,
+    wallet_balance: Number(existingUser?.wallet_balance) || 0,
   });
 
-  await sendInstant(
+  return sendInstant(
     chatId,
-    `🌟 *${toStylishTitle("Welcome")}*, *${escapeMarkdownText(tgName)}*\n` +
+    `✨ *${toStylishTitle("Welcome Back")}*, *${escapeMarkdownText(displayName)}*\n` +
       `━━━━━━━━━━━━━━━━━━━━\n` +
-      `🔵 *Status:* *Request Submitted*\n` +
-      `আপনার ভেরিফিকেশন অনুরোধটি অ্যাডমিনের কাছে পাঠানো হয়েছে। অনুমোদনের জন্য অপেক্ষা করুন।\n` +
+      `🟢 *Account:* *Verified Member*\n` +
+      `🏆 *Success Count:* *${count}*\n` +
+      `⏳ *Pending Count:* *${pending26h.count}*\n` +
+      `💰 *Wallet Balance:* *${formatAmount(walletSummary.walletBalance)}*\n` +
       `━━━━━━━━━━━━━━━━━━━━\n` +
-      `🤝 _Thank you for joining NEXA TG SELL!_`,
-  );
-
-  bot.sendMessage(
-    ADMIN_ID,
-    `📩 *${toStylishTitle("New User Request")}*\n━━━━━━━━━━━━━━━━━━━━\n👤 *Name:* *${escapeMarkdownText(tgName)}*\n🔹 *Username:* ${escapeMarkdownText(usernameDisplay)}\n🆔 *TG ID:* \`${chatId}\``,
-    {
-      parse_mode: "Markdown",
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "✅ Verify User", callback_data: `verify_${chatId}` }],
-        ],
-      },
-    },
+      `_রিপোর্ট জমা দিতে সরাসরি Number লিখে পাঠান।_\n` +
+      `🤝 _Thank you for working with NEXA TG SELL!_`,
+    kb,
   );
 });
 
@@ -3293,14 +3239,35 @@ bot.on("callback_query", async (query) => {
     const check = await checkUserJoinedAllRequired(clickerId);
     if (!check.ok) {
       await bot.answerCallbackQuery(query.id, {
-        text: "❌ এখনো সব গ্রুপ/চ্যানেলে জয়েন করা হয়নি!",
+        text: "⚠️ Please join all required groups and channels first.",
         show_alert: true,
       });
       return sendForceJoinPrompt(clickerChatId, check.missing);
     }
 
+    const existingUser = await getUserState(clickerId);
+    const wasAlreadyVerified = existingUser?.step === "VERIFIED";
+    const fullName =
+      getTelegramFullName(query.from) ||
+      existingUser?.full_name ||
+      `User ${clickerId}`;
+    const usernameDisplay = query.from?.username
+      ? `@${query.from.username}`
+      : existingUser?.username || "Not set";
+
+    await upsertUserState(clickerId, {
+      full_name: fullName,
+      username: query.from?.username
+        ? `@${query.from.username}`
+        : existingUser?.username || null,
+      step: "VERIFIED",
+      success_count: existingUser?.success_count || 0,
+      withdrawable_count: existingUser?.withdrawable_count || 0,
+      wallet_balance: Number(existingUser?.wallet_balance) || 0,
+    });
+
     await bot.answerCallbackQuery(query.id, {
-      text: "✅ ভেরিফিকেশন সফল! এখন বট ব্যবহার করতে পারবেন।",
+      text: "✅ Access verified! Welcome to NEXA TG SELL.",
       show_alert: false,
     });
 
@@ -3308,18 +3275,29 @@ bot.on("callback_query", async (query) => {
       await bot.deleteMessage(clickerChatId, query.message.message_id);
     } catch (_) {}
 
-    const existingUser = await getUserState(clickerId);
-    if (existingUser?.step === "VERIFIED") {
-      return sendInstant(
-        clickerChatId,
-        `✅ *${toStylishTitle("Channel & Group Verified")}*\n━━━━━━━━━━━━━━━━━━━━\nআপনার জয়েনিং যাচাই সম্পন্ন হয়েছে। নিচের মেনু থেকে অপশন ব্যবহার করুন।`,
-        getKeyboardForChat(clickerChatId),
-      );
+    if (!wasAlreadyVerified && Number(clickerId) !== Number(ADMIN_ID)) {
+      const timeInfo = getDhakaTimeInfo();
+      bot
+        .sendMessage(
+          ADMIN_ID,
+          `🔔 *${toStylishTitle("New Member Joined & Verified")}*\n` +
+            `━━━━━━━━━━━━━━━━━━━━\n` +
+            `👤 *Name:* *${escapeMarkdownText(fullName)}*\n` +
+            `🔹 *Username:* ${escapeMarkdownText(usernameDisplay)}\n` +
+            `🆔 *TG ID:* \`${clickerId}\`\n` +
+            `🕒 *Time:* _${timeInfo.fullDateTime}_`,
+          { parse_mode: "Markdown" },
+        )
+        .catch(() => {});
     }
 
     return sendInstant(
       clickerChatId,
-      `✅ *${toStylishTitle("Channel & Group Verified")}*\n━━━━━━━━━━━━━━━━━━━━\nজয়েনিং যাচাই সফল হয়েছে। অ্যাকাউন্ট ভেরিফিকেশন শুরু করতে /start চাপুন।`,
+      `✅ *${toStylishTitle("Access Verified")}*\n` +
+        `━━━━━━━━━━━━━━━━━━━━\n` +
+        `All required *Group* and *Channel* memberships have been confirmed.\n` +
+        `Use the menu below or send a *Number* directly to submit a report.`,
+      getKeyboardForChat(clickerChatId),
     );
   }
 
@@ -3327,7 +3305,7 @@ bot.on("callback_query", async (query) => {
     const joinCheck = await checkUserJoinedAllRequired(clickerId);
     if (!joinCheck.ok) {
       await bot.answerCallbackQuery(query.id, {
-        text: "⚠️ আগে সব Group ও Channel-এ Join করুন!",
+        text: "⚠️ Please join all required groups and channels first.",
         show_alert: true,
       });
       return sendForceJoinPrompt(clickerChatId, joinCheck.missing);
@@ -4631,13 +4609,6 @@ bot.on("message", async (msg) => {
   }
 
   if (text === "💸 Withdraw") {
-    if (!currentState || currentState.step === "PENDING_VERIFY") {
-      return sendInstant(
-        chatId,
-        "⚠️ উইথড্র সেবা ব্যবহার করার জন্য আপনার অ্যাকাউন্ট ভেরিফাইড থাকা আবশ্যক।",
-      );
-    }
-
     const isOpen = await getWithdrawSystemEnabled();
     if (!isOpen) {
       return sendWithdrawClosedNotice(chatId);
@@ -4652,7 +4623,7 @@ bot.on("message", async (msg) => {
     const availCount = walletSummary.availCount;
     const balance = walletSummary.walletBalance;
     const lastPaymentText =
-      currentState.last_payment_status || "No payment yet";
+      currentState?.last_payment_status || "No payment yet";
 
     return sendInstant(
       chatId,
@@ -4790,18 +4761,11 @@ bot.on("message", async (msg) => {
   }
 
   if (text === "👤 Profile") {
-    if (!currentState || currentState.step === "PENDING_VERIFY") {
-      return sendInstant(
-        chatId,
-        "⚠️ প্রোফাইল দেখার জন্য আপনার অ্যাকাউন্ট ভেরিফাইড থাকা আবশ্যক।",
-      );
-    }
-
     const timeInfo = getDhakaTimeInfo();
     const usernameDisplay = msg.from?.username
       ? `@${msg.from.username}`
       : "Not set";
-    const displayName = currentState.full_name || tgName;
+    const displayName = currentState?.full_name || tgName;
 
     const [holdHours, pending26hInfo, walletSummary, successRes] =
       await Promise.all([
@@ -4834,8 +4798,8 @@ bot.on("message", async (msg) => {
         `📈 *${toStylishTitle("Statistics")}*\n` +
         `• *Today Success:* *${todaySuccessCount}*\n` +
         `• *Monthly Success:* *${monthlySuccessCount}*\n` +
-        `• *Active Success:* *${Number(currentState.success_count || 0)}*\n` +
-        `• *New Balance:* *${formatAmount(Number(currentState.new_balance || 0))}*\n` +
+        `• *Active Success:* *${Number(currentState?.success_count || 0)}*\n` +
+        `• *New Balance:* *${formatAmount(Number(currentState?.new_balance || 0))}*\n` +
         `• *Wallet Balance:* *${formatAmount(walletSummary.walletBalance)}*\n` +
         `• *${formatNumberValue(holdHours)}h Pending:* *${pending26hInfo.count}*\n` +
         `• *Estimated Time:* *${pending26hInfo.remainingText}*`,
@@ -4844,13 +4808,6 @@ bot.on("message", async (msg) => {
   }
 
   if (text === "📊 Report Check") {
-    if (!currentState || currentState.step === "PENDING_VERIFY") {
-      return sendInstant(
-        chatId,
-        "⚠️ রিপোর্ট দেখার জন্য আপনার অ্যাকাউন্ট ভেরিফাইড থাকা আবশ্যক।",
-      );
-    }
-
     const timeInfo = getDhakaTimeInfo();
     const prevMonthKey = getPreviousMonthKey(timeInfo.reportMonth);
     const isAdminUser = Number(chatId) === Number(ADMIN_ID);
@@ -4954,26 +4911,15 @@ bot.on("message", async (msg) => {
   }
 
   // ভেরিফাইড ইউজার সরাসরি মেসেজে নম্বর পাঠালে সেটি রিপোর্ট হিসেবে গ্রহণ করবে
-  if (currentState && currentState.step === "VERIFIED") {
-    const reporterName = currentState.full_name || tgName;
+  const reporterName = currentState?.full_name || tgName;
 
-    if (isValidNumberInput(text)) {
-      await handleDirectReportSubmission(chatId, text.trim(), reporterName, kb);
-    } else {
-      await sendInstant(
-        chatId,
-        `🔢 *${toStylishTitle("Direct Report Info")}*\n━━━━━━━━━━━━━━━━━━━━\nনতুন রিপোর্ট জমা দিতে সরাসরি আপনার *Number* লিখে পাঠান।`,
-        kb,
-      );
-    }
-    return;
-  }
-
-  // ভেরিফাইড না হয়ে থাকলে
-  if (!currentState || currentState.step === "PENDING_VERIFY") {
+  if (isValidNumberInput(text)) {
+    await handleDirectReportSubmission(chatId, text.trim(), reporterName, kb);
+  } else {
     await sendInstant(
       chatId,
-      "⚠️ রিপোর্ট জমা দেওয়ার জন্য আপনার অ্যাকাউন্ট ভেরিফাইড থাকা আবশ্যক।",
+      `🔢 *${toStylishTitle("Direct Report Info")}*\n━━━━━━━━━━━━━━━━━━━━\nনতুন রিপোর্ট জমা দিতে সরাসরি আপনার *Number* লিখে পাঠান।`,
+      kb,
     );
   }
 });
