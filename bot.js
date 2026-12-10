@@ -45,6 +45,10 @@ const REQUIRED_CHATS = [
   },
 ];
 
+function isPrivateChat(msg) {
+  return msg?.chat?.type === "private";
+}
+
 bot.on("polling_error", (err) => {
   console.error("Polling Error:", err?.code || err?.message || err);
 });
@@ -3123,8 +3127,9 @@ async function promptUserInfoLookup(chatId) {
   );
 }
 
-// /capacity command
+// /capacity command (শুধুমাত্র Private Chat)
 bot.onText(/^\/capacity(?:@[\w_]+)?(?:\s|$)/i, async (msg) => {
+  if (!isPrivateChat(msg)) return;
   if (Number(msg.chat.id) !== Number(ADMIN_ID)) {
     const joinCheck = await checkUserJoinedAllRequired(msg.chat.id);
     if (!joinCheck.ok) {
@@ -3134,8 +3139,9 @@ bot.onText(/^\/capacity(?:@[\w_]+)?(?:\s|$)/i, async (msg) => {
   return sendCountryCapacityOverview(msg.chat.id);
 });
 
-// Commands
+// Commands (শুধুমাত্র Private Chat)
 bot.onText(/\/broadcast(?:\s+([\s\S]+))?/, async (msg, match) => {
+  if (!isPrivateChat(msg)) return;
   const chatId = msg.chat.id;
   if (Number(chatId) !== Number(ADMIN_ID)) return;
   const broadcastText = match?.[1]?.trim();
@@ -3144,12 +3150,14 @@ bot.onText(/\/broadcast(?:\s+([\s\S]+))?/, async (msg, match) => {
 });
 
 bot.onText(/\/(admin|panel)/, async (msg) => {
+  if (!isPrivateChat(msg)) return;
   if (Number(msg.chat.id) !== Number(ADMIN_ID)) return;
   return sendAdminDashboardMenu(msg.chat.id);
 });
 
-// /start
+// /start (শুধুমাত্র Private Chat)
 bot.onText(/\/start/, async (msg) => {
+  if (!isPrivateChat(msg)) return;
   const chatId = msg.chat.id;
   const tgName = getTelegramFullName(msg.from);
   const existingUser = await getUserState(chatId);
@@ -3227,6 +3235,9 @@ bot.onText(/\/start/, async (msg) => {
 // Inline Buttons
 bot.on("callback_query", async (query) => {
   const data = query.data;
+  if (!query.message || query.message.chat?.type !== "private") {
+    return bot.answerCallbackQuery(query.id).catch(() => {});
+  }
   const clickerChatId = query.message.chat.id;
   const clickerId = Number(query.from?.id || clickerChatId);
   const kb = getKeyboardForChat(clickerChatId);
@@ -4362,8 +4373,10 @@ bot.on("callback_query", async (query) => {
   }
 });
 
-// Messages
+// Messages (শুধুমাত্র Private Chat)
 bot.on("message", async (msg) => {
+  if (!isPrivateChat(msg)) return;
+
   const chatId = msg.chat.id;
   const text = msg.text;
   const hasPhoto = Array.isArray(msg.photo) && msg.photo.length > 0;
