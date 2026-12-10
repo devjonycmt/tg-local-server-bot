@@ -205,7 +205,7 @@ async function sendForceJoinPrompt(chatId, missingList = REQUIRED_CHATS) {
   for (const item of missingList) {
     buttons.push([
       {
-        text: sanitizeButtonText(`➕ Join ${item.title}`),
+        text: sanitizeButtonText(`🔗 Join ${item.title}`),
         url: item.url,
       },
     ]);
@@ -213,18 +213,18 @@ async function sendForceJoinPrompt(chatId, missingList = REQUIRED_CHATS) {
 
   buttons.push([
     {
-      text: "✅ Verify",
+      text: "✅ Verify Access",
       callback_data: "force_join_verify",
     },
   ]);
 
   return bot.sendMessage(
     chatId,
-    `🔒 *${toStylishTitle("Join Required First")}*\n` +
+    `🛡️ *${toStylishTitle("Membership Check Required")}*\n` +
       `━━━━━━━━━━━━━━━━━━━━\n` +
-      `বটের অন্যান্য অপশন ব্যবহার করতে হলে নিচের *Group* ও *Channel* গুলোতে অবশ্যই জয়েন করতে হবে।\n\n` +
-      `১. নিচের বাটনগুলো থেকে সব গ্রুপ ও চ্যানেলে *Join* করুন।\n` +
-      `২. জয়েন করার পর নিচের *✅ Verify* বাটনে ক্লিক করুন।`,
+      `To unlock full access to *NEXA TG SELL*, please join our official *Group* and *Channel* first.\n\n` +
+      `• *Step 1:* Tap the join buttons below to enter every required chat.\n` +
+      `• *Step 2:* Once joined, tap *✅ Verify Access* to continue.`,
     {
       parse_mode: "Markdown",
       reply_markup: {
