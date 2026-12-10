@@ -2907,18 +2907,31 @@ function formatSingleWithdrawCard(w) {
         ? "Rejected Withdraw"
         : "Withdraw Request";
 
+  const safeName = escapeMarkdownText(w.full_name || "User");
+  const safeUsername = w.username
+    ? escapeMarkdownText(
+        String(w.username).startsWith("@") ? w.username : `@${w.username}`,
+      )
+    : "Not set";
+  const safeMethod = escapeMarkdownText(w.payment_method || "Binance");
+  const safeBinanceId = escapeMarkdownText(w.binance_id || "N/A");
+  const safeDates = escapeMarkdownText(
+    w.report_dates || w.created_date || "N/A",
+  );
+  const safeTime = escapeMarkdownText(w.created_at_dhaka || "N/A");
+
   const text =
     `💸 *${toStylishTitle(cardTitle)}*\n` +
     `━━━━━━━━━━━━━━━━━━━━\n` +
     `🆔 *Withdraw ID:* \`${w.id}\`\n` +
-    `👤 *Name:* *${w.full_name || "User"}*\n` +
-    `🔹 *Username:* ${w.username || "Not set"}\n` +
+    `👤 *Name:* *${safeName}*\n` +
+    `🔹 *Username:* ${safeUsername}\n` +
     `🆔 *TG ID:* \`${w.chat_id}\`\n` +
-    `🟡 *Method:* *${w.payment_method || "Binance"}*\n` +
-    `🆔 *Binance User:* \`${w.binance_id || "N/A"}\`\n` +
+    `🟡 *Method:* *${safeMethod}*\n` +
+    `🆔 *Binance User:* \`${safeBinanceId}\`\n` +
     `🔢 *Count:* *${w.count_used || 0}*  ·  💰 *Amount:* *${formatAmount(w.amount)}*\n` +
-    `📅 *Dates:* ${w.report_dates || w.created_date || "N/A"}\n` +
-    `🕒 *Time:* _${w.created_at_dhaka || "N/A"}_\n` +
+    `📅 *Dates:* ${safeDates}\n` +
+    `🕒 *Time:* _${safeTime}_\n` +
     `📌 *Status:* *${statusBadge}*`;
 
   let inlineKeyboard;
@@ -2941,6 +2954,58 @@ function formatSingleWithdrawCard(w) {
   };
 }
 
+async function sendWithdrawRequestsList(chatId, filterStatus = "PENDING") {
+  const normalizedStatus = String(filterStatus || "PENDING").toUpperCase();
+
+  const { data: rows, error } = await supabase
+    .from("withdrawals")
+    .select("*")
+    .eq("status", normalizedStatus)
+    .order("id", { ascending: false })
+    .limit(10);
+
+  if (error) {
+    console.error("Withdraw List Fetch Error:", error);
+    return sendInstant(
+      chatId,
+      "❌ Withdraw তালিকা লোড করা যায়নি।",
+      getKeyboardForChat(chatId),
+    );
+  }
+
+  if (!rows || rows.length === 0) {
+    const emptyLabel =
+      normalizedStatus === "SUCCESS"
+        ? "Success Withdraw"
+        : normalizedStatus === "REJECTED"
+          ? "Reject Withdraw"
+          : "Withdraw Request";
+
+    return sendInstant(
+      chatId,
+      `💸 *${toStylishTitle(emptyLabel)}*\n━━━━━━━━━━━━━━━━━━━━\n_বর্তমানে কোনো ${emptyLabel} পাওয়া যায়নি।_`,
+      getKeyboardForChat(chatId),
+    );
+  }
+
+  for (const w of rows) {
+    const card = formatSingleWithdrawCard(w);
+    try {
+      await sendInstant(chatId, card.text, {
+        reply_markup: card.replyMarkup,
+      });
+    } catch (sendErr) {
+      console.error(
+        "Withdraw Card Markdown Error:",
+        sendErr?.message || sendErr,
+      );
+      const plainText = card.text.replace(/[*_`]/g, "");
+      await bot.sendMessage(chatId, plainText, {
+        reply_markup: card.replyMarkup,
+      });
+    }
+  }
+}
 async function sendWithdrawRequestsList(chatId, filterStatus = "PENDING") {
   const normalizedStatus = String(filterStatus || "PENDING").toUpperCase();
 
@@ -3168,6 +3233,7 @@ bot.onText(/\/start/, async (msg) => {
 
 // Inline Buttons
 bot.on("callback_query", async (query) => {
+  const clickerId = Number(query.from?.id || clickerChatId);
   const data = query.data;
   const clickerChatId = query.message.chat.id;
   const kb = getKeyboardForChat(clickerChatId);
