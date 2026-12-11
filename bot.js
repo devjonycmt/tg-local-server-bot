@@ -402,18 +402,10 @@ async function setBotActiveStatus(active) {
   return true;
 }
 
-function sendBotMaintenanceNotice(chatId, submittedNumber = null) {
-  const numberLine = submittedNumber
-    ? `📱 *Number:* \`${escapeMarkdownText(submittedNumber)}\`\n`
-    : "";
-
+function sendBotMaintenanceNotice(chatId) {
   return sendInstant(
     chatId,
-    `🛠️ *${toStylishTitle("Bot Under Maintenance")}*\n` +
-      `━━━━━━━━━━━━━━━━━━━━\n` +
-      `${numberLine}` +
-      `বর্তমানে *Bot Maintenance* চলছে, তাই বট সাময়িকভাবে *OFF* আছে।\n` +
-      `_মেইনটেন্যান্স শেষ হলে আপনি পুনরায় নম্বর সাবমিট করতে পারবেন।_`,
+    `🛠️ *Bot Under Maintenance*\nBot is under maintenance. Please try again later.`,
     getKeyboardForChat(chatId),
   );
 }
@@ -1568,7 +1560,7 @@ async function handleDirectReportSubmission(
 ) {
   const botActive = await getBotActiveStatus(true);
   if (!botActive) {
-    return sendBotMaintenanceNotice(chatId, cleanNumber);
+    return sendBotMaintenanceNotice(chatId);
   }
 
   const inputDigits = normalizePhoneDigits(cleanNumber);
@@ -4996,10 +4988,7 @@ bot.on("message", async (msg) => {
     if (Number(chatId) !== Number(ADMIN_ID)) {
       const botActive = await getBotActiveStatus(true);
       if (!botActive) {
-        return sendBotMaintenanceNotice(
-          chatId,
-          currentState.active_report_number || null,
-        );
+        return sendBotMaintenanceNotice(chatId);
       }
     }
 
@@ -5070,21 +5059,17 @@ bot.on("message", async (msg) => {
     if (Number(chatId) !== Number(ADMIN_ID)) {
       const botActive = await getBotActiveStatus(true);
       if (!botActive) {
-        return sendBotMaintenanceNotice(chatId, text.trim());
+        return sendBotMaintenanceNotice(chatId);
       }
     }
     await handleDirectReportSubmission(chatId, text.trim(), reporterName, kb);
   } else {
     const botActive = await getBotActiveStatus(false);
     const infoFooter = botActive
-      ? `নতুন রিপোর্ট জমা দিতে সরাসরি আপনার *Number* লিখে পাঠান।`
-      : `🛠️ *Bot Maintenance চলছে — বর্তমানে নতুন নম্বর সাবমিট সাময়িকভাবে বন্ধ।*`;
+      ? `Send your *Number* directly to submit a report.`
+      : `Bot is under maintenance. Please try again later.`;
 
-    await sendInstant(
-      chatId,
-      `🔢 *${toStylishTitle("Direct Report Info")}*\n━━━━━━━━━━━━━━━━━━━━\n${infoFooter}`,
-      kb,
-    );
+    await sendInstant(chatId, `🔢 *Direct Report*\n${infoFooter}`, kb);
   }
 });
 
