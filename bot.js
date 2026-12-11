@@ -24,6 +24,8 @@ const DEFAULT_VERIFY_SECONDS = 600;
 let inMemoryHoldHours = DEFAULT_HOLD_HOURS;
 let inMemoryVerifySeconds = DEFAULT_VERIFY_SECONDS;
 let cachedWorkRate = null;
+let cachedBotActive = null;
+let lastBotActiveFetchMs = 0;
 let lastRateFetchMs = 0;
 let lastHoldFetchMs = 0;
 let lastVerifySecFetchMs = 0;
@@ -346,6 +348,74 @@ function formatRemainingDuration(diffMs) {
   const hours = Math.floor(totalMinutes / 60);
   const minutes = totalMinutes % 60;
   return `${hours}h ${minutes}m`;
+}
+
+// Bot Maintenance On/Off Helper
+async function getBotActiveStatus(forceFresh = false) {
+  const now = Date.now();
+  if (
+    !forceFresh &&
+    cachedBotActive !== null &&
+    now - lastBotActiveFetchMs < 5000
+  ) {
+    return cachedBotActive;
+  }
+
+  const { data, error } = await supabase
+    .from("bot_settings")
+    .select("*")
+    .eq("id", "default")
+    .single();
+
+  lastBotActiveFetchMs = now;
+
+  if (error && error.code !== "PGRST116") {
+    return cachedBotActive ?? true;
+  }
+
+  if (typeof data?.bot_active === "boolean") {
+    cachedBotActive = data.bot_active;
+    return cachedBotActive;
+  }
+
+  return cachedBotActive ?? true;
+}
+
+async function setBotActiveStatus(active) {
+  const cleanVal = Boolean(active);
+  cachedBotActive = cleanVal;
+  lastBotActiveFetchMs = Date.now();
+
+  const { error } = await supabase.from("bot_settings").upsert(
+    {
+      id: "default",
+      bot_active: cleanVal,
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: "id" },
+  );
+
+  if (error && error.code !== "PGRST204") {
+    console.error("Bot Active Toggle Error:", error);
+    return false;
+  }
+  return true;
+}
+
+function sendBotMaintenanceNotice(chatId, submittedNumber = null) {
+  const numberLine = submittedNumber
+    ? `📱 *Number:* \`${escapeMarkdownText(submittedNumber)}\`\n`
+    : "";
+
+  return sendInstant(
+    chatId,
+    `🛠️ *${toStylishTitle("Bot Under Maintenance")}*\n` +
+      `━━━━━━━━━━━━━━━━━━━━\n` +
+      `${numberLine}` +
+      `বর্তমানে *Bot Maintenance* চলছে, তাই বট সাময়িকভাবে *OFF* আছে।\n` +
+      `_মেইনটেন্যান্স শেষ হলে আপনি পুনরায় নম্বর সাবমিট করতে পারবেন।_`,
+    getKeyboardForChat(chatId),
+  );
 }
 
 async function getHoldHours(forceFresh = false) {
@@ -1489,13 +1559,18 @@ async function createUserReport(
   return data;
 }
 
-// সরাসরি মেসেজে নম্বর পাঠালে Rejected Number Check (2nd time forbidden) + Duplicate Check + Country + Capacity চেক করে রিপোর্ট গ্রহণ করে
+// সরাসরি মেসেজে নম্বর পাঠালে Bot Maintenance + Rejected Number Check + Duplicate Check + Country + Capacity চেক করে রিপোর্ট গ্রহণ করে
 async function handleDirectReportSubmission(
   chatId,
   cleanNumber,
   reporterName,
   kb,
 ) {
+  const botActive = await getBotActiveStatus(true);
+  if (!botActive) {
+    return sendBotMaintenanceNotice(chatId, cleanNumber);
+  }
+
   const inputDigits = normalizePhoneDigits(cleanNumber);
 
   const { data: allExistingReports, error: dupErr } = await supabase
@@ -2859,6 +2934,7 @@ async function getAdminBalanceAccountingSummary(
 
 async function sendAdminDashboardMenu(chatId) {
   const [
+    botActive,
     currentHoldHours,
     currentVerifySec,
     withdrawEnabled,
@@ -2866,6 +2942,7 @@ async function sendAdminDashboardMenu(chatId) {
     countries,
     fallbackRate,
   ] = await Promise.all([
+    getBotActiveStatus(true),
     getHoldHours(),
     getVerifySeconds(),
     getWithdrawSystemEnabled(),
@@ -2900,6 +2977,7 @@ async function sendAdminDashboardMenu(chatId) {
       `• *Withdraw Pending Balance:* *${formatAmount(accounting.withdrawPendingBalance)}* (*${accounting.withdrawPendingCount}* req)\n` +
       `• *Withdraw Success Balance:* *${formatAmount(accounting.withdrawSuccessBalance)}* (*${accounting.withdrawSuccessCount}* req)\n` +
       `━━━━━━━━━━━━━━━━━━━━\n` +
+      `• *Bot Status:* *${botActive ? "🟢 ON (Active)" : "🔴 OFF (Maintenance)"}*\n` +
       `• *Verify Wait Time:* *${currentVerifySec}s*\n` +
       `• *Full Report Window:* *${formatNumberValue(currentHoldHours)}* hours\n` +
       `• *Withdraw System:* *${withdrawEnabled ? "🟢 ON" : "🔴 OFF"}*\n` +
@@ -2909,6 +2987,14 @@ async function sendAdminDashboardMenu(chatId) {
     {
       reply_markup: {
         inline_keyboard: [
+          [
+            {
+              text: botActive
+                ? "🔴 Turn Bot OFF (Maintenance)"
+                : "🟢 Turn Bot ON (Live)",
+              callback_data: "adm_toggle_bot",
+            },
+          ],
           [
             { text: "🌍 Capacity", callback_data: "cap_manage_list" },
             { text: "➕ Add Country", callback_data: "cap_add_prompt" },
@@ -3139,6 +3225,29 @@ bot.onText(/^\/capacity(?:@[\w_]+)?(?:\s|$)/i, async (msg) => {
   return sendCountryCapacityOverview(msg.chat.id);
 });
 
+// Admin Bot On/Off Commands (শুধুমাত্র Private Chat)
+bot.onText(/^\/botoff(?:@[\w_]+)?$/i, async (msg) => {
+  if (!isPrivateChat(msg)) return;
+  if (Number(msg.chat.id) !== Number(ADMIN_ID)) return;
+  await setBotActiveStatus(false);
+  return sendInstant(
+    msg.chat.id,
+    `🔴 *${toStylishTitle("Bot Turned OFF")}*\n━━━━━━━━━━━━━━━━━━━━\nবট এখন *Maintenance* মোডে আছে। ইউজার নম্বর সাবমিট করতে গেলে মেইনটেন্যান্স নোটিস দেখতে পাবে।`,
+    getKeyboardForChat(msg.chat.id),
+  );
+});
+
+bot.onText(/^\/boton(?:@[\w_]+)?$/i, async (msg) => {
+  if (!isPrivateChat(msg)) return;
+  if (Number(msg.chat.id) !== Number(ADMIN_ID)) return;
+  await setBotActiveStatus(true);
+  return sendInstant(
+    msg.chat.id,
+    `🟢 *${toStylishTitle("Bot Turned ON")}*\n━━━━━━━━━━━━━━━━━━━━\nবট আবার *Live* মোডে চালু হয়েছে। ইউজাররা স্বাভাবিকভাবে নম্বর সাবমিট করতে পারবেন।`,
+    getKeyboardForChat(msg.chat.id),
+  );
+});
+
 // Commands (শুধুমাত্র Private Chat)
 bot.onText(/\/broadcast(?:\s+([\s\S]+))?/, async (msg, match) => {
   if (!isPrivateChat(msg)) return;
@@ -3164,9 +3273,13 @@ bot.onText(/\/start/, async (msg) => {
   const kb = getKeyboardForChat(chatId);
 
   if (Number(chatId) === Number(ADMIN_ID)) {
-    const [currentHoldHours, currentVerifySec, todayCounts] = await Promise.all(
-      [getHoldHours(), getVerifySeconds(), getTodayAdminReportCounts()],
-    );
+    const [botActive, currentHoldHours, currentVerifySec, todayCounts] =
+      await Promise.all([
+        getBotActiveStatus(true),
+        getHoldHours(),
+        getVerifySeconds(),
+        getTodayAdminReportCounts(),
+      ]);
     await upsertUserState(chatId, {
       full_name: existingUser?.full_name || tgName,
       username: msg.from?.username
@@ -3181,7 +3294,7 @@ bot.onText(/\/start/, async (msg) => {
       chatId,
       `👑 *${toStylishTitle("Welcome Admin")}*, *${escapeMarkdownText(existingUser?.full_name || tgName)}*\n` +
         `━━━━━━━━━━━━━━━━━━━━\n` +
-        `🟢 *Status:* *System Active*\n` +
+        `• *Bot Status:* *${botActive ? "🟢 ON (Active)" : "🔴 OFF (Maintenance)"}*\n` +
         `⏱️ *Verify Wait:* *${currentVerifySec}s*  ·  📋 *Report:* *${formatNumberValue(currentHoldHours)}h*\n` +
         `━━━━━━━━━━━━━━━━━━━━\n` +
         `📊 *${toStylishTitle("Today Report Counts")}*\n` +
@@ -3201,7 +3314,8 @@ bot.onText(/\/start/, async (msg) => {
 
   const displayName = existingUser?.full_name || tgName;
   const count = existingUser?.success_count || 0;
-  const [pending26h, walletSummary] = await Promise.all([
+  const [botActive, pending26h, walletSummary] = await Promise.all([
+    getBotActiveStatus(true),
     getPending26hInfo(chatId),
     getUserWalletSummary(chatId, existingUser),
   ]);
@@ -3217,6 +3331,10 @@ bot.onText(/\/start/, async (msg) => {
     wallet_balance: Number(existingUser?.wallet_balance) || 0,
   });
 
+  const maintBanner = botActive
+    ? `_রিপোর্ট জমা দিতে সরাসরি Number লিখে পাঠান।_`
+    : `🛠️ *Bot Maintenance চলছে — বর্তমানে নতুন নম্বর সাবমিট সাময়িকভাবে বন্ধ।*`;
+
   return sendInstant(
     chatId,
     `✨ *${toStylishTitle("Welcome Back")}*, *${escapeMarkdownText(displayName)}*\n` +
@@ -3226,7 +3344,7 @@ bot.onText(/\/start/, async (msg) => {
       `⏳ *Pending Count:* *${pending26h.count}*\n` +
       `💰 *Wallet Balance:* *${formatAmount(walletSummary.walletBalance)}*\n` +
       `━━━━━━━━━━━━━━━━━━━━\n` +
-      `_রিপোর্ট জমা দিতে সরাসরি Number লিখে পাঠান।_\n` +
+      `${maintBanner}\n` +
       `🤝 _Thank you for working with NEXA TG SELL!_`,
     kb,
   );
@@ -3417,6 +3535,18 @@ bot.on("callback_query", async (query) => {
   if (data === "wd_history") {
     await sendUserWithdrawHistory(clickerChatId);
     return bot.answerCallbackQuery(query.id);
+  } else if (data === "adm_toggle_bot") {
+    if (Number(clickerId) !== Number(ADMIN_ID))
+      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
+    const currentBotActive = await getBotActiveStatus(true);
+    const nextBotActive = !currentBotActive;
+    await setBotActiveStatus(nextBotActive);
+    await sendAdminDashboardMenu(ADMIN_ID);
+    return bot.answerCallbackQuery(query.id, {
+      text: nextBotActive
+        ? "🟢 Bot ON করা হয়েছে (Live)"
+        : "🔴 Bot OFF করা হয়েছে (Maintenance)",
+    });
   } else if (data === "adm_toggle_withdraw") {
     if (Number(clickerId) !== Number(ADMIN_ID))
       return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
@@ -4863,6 +4993,16 @@ bot.on("message", async (msg) => {
 
   // ইউজার ডিজিট/OTP পাঠালে
   if (currentState && currentState.step === "AWAITING_SECRET_DIGIT") {
+    if (Number(chatId) !== Number(ADMIN_ID)) {
+      const botActive = await getBotActiveStatus(true);
+      if (!botActive) {
+        return sendBotMaintenanceNotice(
+          chatId,
+          currentState.active_report_number || null,
+        );
+      }
+    }
+
     let targetNumber = currentState.active_report_number || "N/A";
     const reportId = currentState.active_report_id;
     const reporterName = currentState.full_name || tgName;
@@ -4927,11 +5067,22 @@ bot.on("message", async (msg) => {
   const reporterName = currentState?.full_name || tgName;
 
   if (isValidNumberInput(text)) {
+    if (Number(chatId) !== Number(ADMIN_ID)) {
+      const botActive = await getBotActiveStatus(true);
+      if (!botActive) {
+        return sendBotMaintenanceNotice(chatId, text.trim());
+      }
+    }
     await handleDirectReportSubmission(chatId, text.trim(), reporterName, kb);
   } else {
+    const botActive = await getBotActiveStatus(false);
+    const infoFooter = botActive
+      ? `নতুন রিপোর্ট জমা দিতে সরাসরি আপনার *Number* লিখে পাঠান।`
+      : `🛠️ *Bot Maintenance চলছে — বর্তমানে নতুন নম্বর সাবমিট সাময়িকভাবে বন্ধ।*`;
+
     await sendInstant(
       chatId,
-      `🔢 *${toStylishTitle("Direct Report Info")}*\n━━━━━━━━━━━━━━━━━━━━\nনতুন রিপোর্ট জমা দিতে সরাসরি আপনার *Number* লিখে পাঠান।`,
+      `🔢 *${toStylishTitle("Direct Report Info")}*\n━━━━━━━━━━━━━━━━━━━━\n${infoFooter}`,
       kb,
     );
   }
