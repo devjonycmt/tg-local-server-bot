@@ -18,7 +18,6 @@ if (!token || !ADMIN_ID || !SUPABASE_URL || !SUPABASE_KEY) {
 const DEFAULT_HOLD_HOURS = 48;
 const DEFAULT_VERIFY_SECONDS = 600;
 
-// Fast In-Memory Caches
 let inMemoryHoldHours = DEFAULT_HOLD_HOURS;
 let inMemoryVerifySeconds = DEFAULT_VERIFY_SECONDS;
 let cachedWorkRate = null;
@@ -31,8 +30,8 @@ let lastSettingsFetchMs = 0;
 let lastCountriesFetchMs = 0;
 
 const userStateCache = new Map();
-const USER_CACHE_TTL_MS = 4000;
-const SETTINGS_CACHE_TTL_MS = 4000;
+const USER_CACHE_TTL_MS = 5000;
+const SETTINGS_CACHE_TTL_MS = 5000;
 const COUNTRIES_CACHE_TTL_MS = 5000;
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
@@ -41,7 +40,7 @@ const supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
 
 const bot = new TelegramBot(token, {
   polling: {
-    interval: 100,
+    interval: 80,
     autoStart: true,
     params: { timeout: 25 },
   },
@@ -75,6 +74,10 @@ process.on("unhandledRejection", (err) => {
 process.on("uncaughtException", (err) => {
   console.error("Uncaught Exception:", err);
 });
+
+function ackCallback(queryId, options = {}) {
+  return bot.answerCallbackQuery(queryId, options).catch(() => {});
+}
 
 function toStylishTitle(str) {
   const map = {
@@ -189,7 +192,6 @@ function sendInstant(chatId, text, options = {}) {
   });
 }
 
-// Single consolidated settings fetcher to avoid multiple roundtrips
 async function getBotSettingsSnapshot(forceFresh = false) {
   const now = Date.now();
   if (
@@ -226,7 +228,6 @@ async function getBotSettingsSnapshot(forceFresh = false) {
   return cachedSettingsRow || null;
 }
 
-// Force Join Helper (runs required chat checks in parallel)
 async function checkUserJoinedAllRequired(userId) {
   if (!REQUIRED_CHATS || REQUIRED_CHATS.length === 0) {
     return { ok: true, missing: [] };
@@ -942,7 +943,7 @@ async function getUserState(chatId, useCache = true) {
     return data || null;
   }
 
-  await sleep(60);
+  await sleep(40);
   const retry = await supabase
     .from("name_verifications")
     .select("*")
@@ -1549,7 +1550,7 @@ async function createUserReport(
   return data;
 }
 
-// Fast direct number submission with targeted DB lookup instead of full table scan
+// Bot OFF থাকলে নম্বর ডেটাবেসে সেভ হয় না ও মেইনটেন্যান্স নোটিস দেখায়
 async function handleDirectReportSubmission(
   chatId,
   cleanNumber,
@@ -2095,7 +2096,7 @@ async function executeBroadcastPayload(adminChatId, msg) {
   let deliveredCount = 0;
   let failedCount = 0;
 
-  const CONCURRENCY = 12;
+  const CONCURRENCY = 15;
   for (let i = 0; i < uniqueChatIds.length; i += CONCURRENCY) {
     const chunk = uniqueChatIds.slice(i, i + CONCURRENCY);
     const chunkResults = await Promise.all(
@@ -3324,27 +3325,61 @@ bot.onText(/\/start/, async (msg) => {
   );
 });
 
-// Inline Buttons
+// Inline Buttons (Instant ACK on click)
 bot.on("callback_query", async (query) => {
   const data = query.data;
   if (!query.message || query.message.chat?.type !== "private") {
-    return bot.answerCallbackQuery(query.id).catch(() => {});
+    return ackCallback(query.id);
   }
   const clickerChatId = query.message.chat.id;
   const clickerId = Number(query.from?.id || clickerChatId);
   const kb = getKeyboardForChat(clickerChatId);
 
   if (data === "wd_done_noop" || data === "ver_done_noop") {
-    return bot.answerCallbackQuery(query.id);
+    return ackCallback(query.id);
+  }
+
+  if (data.startsWith("chk_ver_")) {
+    const [, , , readyAtStr] = data.split("_");
+    const readyAtMs = Number(readyAtStr);
+    const leftSec = Math.ceil((readyAtMs - Date.now()) / 1000);
+
+    if (leftSec > 0) {
+      return ackCallback(query.id, {
+        text: `⏳ Wait ${leftSec}s`,
+        show_alert: false,
+      });
+    }
+
+    await ackCallback(query.id, {
+      text: "✅ Account Verification Successful",
+    });
+
+    await bot
+      .editMessageReplyMarkup(
+        {
+          inline_keyboard: [
+            [
+              {
+                text: "✅ Account Verification Successful",
+                callback_data: "ver_done_noop",
+              },
+            ],
+          ],
+        },
+        {
+          chat_id: clickerChatId,
+          message_id: query.message.message_id,
+        },
+      )
+      .catch(() => {});
+    return;
   }
 
   if (data === "force_join_verify") {
+    await ackCallback(query.id);
     const check = await checkUserJoinedAllRequired(clickerId);
     if (!check.ok) {
-      await bot.answerCallbackQuery(query.id, {
-        text: "⚠️ Please join all required groups and channels first.",
-        show_alert: true,
-      });
       return sendForceJoinPrompt(clickerChatId, check.missing);
     }
 
@@ -3367,11 +3402,6 @@ bot.on("callback_query", async (query) => {
       success_count: existingUser?.success_count || 0,
       withdrawable_count: existingUser?.withdrawable_count || 0,
       wallet_balance: Number(existingUser?.wallet_balance) || 0,
-    });
-
-    await bot.answerCallbackQuery(query.id, {
-      text: "✅ Access verified! Welcome to NEXA TG SELL.",
-      show_alert: false,
     });
 
     bot.deleteMessage(clickerChatId, query.message.message_id).catch(() => {});
@@ -3402,80 +3432,35 @@ bot.on("callback_query", async (query) => {
     );
   }
 
+  // Acknowledge click immediately so UI feels instant
+  await ackCallback(query.id);
+
   if (Number(clickerId) !== Number(ADMIN_ID)) {
     const joinCheck = await checkUserJoinedAllRequired(clickerId);
     if (!joinCheck.ok) {
-      await bot.answerCallbackQuery(query.id, {
-        text: "⚠️ Please join all required groups and channels first.",
-        show_alert: true,
-      });
       return sendForceJoinPrompt(clickerChatId, joinCheck.missing);
     }
   }
 
-  if (data.startsWith("chk_ver_")) {
-    const [, , , readyAtStr] = data.split("_");
-    const readyAtMs = Number(readyAtStr);
-    const leftSec = Math.ceil((readyAtMs - Date.now()) / 1000);
-
-    if (leftSec > 0) {
-      return bot.answerCallbackQuery(query.id, {
-        text: `⏳ Wait ${leftSec}s`,
-        show_alert: false,
-      });
-    }
-
-    await bot
-      .editMessageReplyMarkup(
-        {
-          inline_keyboard: [
-            [
-              {
-                text: "✅ Account Verification Successful",
-                callback_data: "ver_done_noop",
-              },
-            ],
-          ],
-        },
-        {
-          chat_id: clickerChatId,
-          message_id: query.message.message_id,
-        },
-      )
-      .catch(() => {});
-
-    return bot.answerCallbackQuery(query.id, {
-      text: "✅ Account Verification Successful",
-    });
-  }
-
   if (data === "cap_manage_list") {
-    if (Number(clickerId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
-    await sendCountryButtonsList(ADMIN_ID);
-    return bot.answerCallbackQuery(query.id);
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
+    return sendCountryButtonsList(ADMIN_ID);
   } else if (data === "cap_add_prompt") {
-    if (Number(clickerId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
     await upsertUserState(ADMIN_ID, { step: "ADMIN_AWAITING_COUNTRY_ADD" });
-    await sendInstant(
+    return sendInstant(
       ADMIN_ID,
       `🌍 *${toStylishTitle("Add Country")}*\n` +
         `━━━━━━━━━━━━━━━━━━━━\n` +
         `শুধু Flag ও Country Name লিখুন (যেমন: \`🇨🇳 China\`):`,
       kb,
     );
-    return bot.answerCallbackQuery(query.id);
   } else if (data.startsWith("cap_pick_")) {
-    if (Number(clickerId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
     const countryId = Number(data.split("_")[2]);
     const countries = await getAllCountries(false);
     const c = countries.find((item) => Number(item.id) === countryId);
-
-    if (!c) {
-      return bot.answerCallbackQuery(query.id, { text: "দেশ পাওয়া যায়নি" });
-    }
+    if (!c) return;
 
     await upsertUserState(ADMIN_ID, {
       step: "ADMIN_AWAITING_COUNTRY_CAP",
@@ -3484,7 +3469,7 @@ bot.on("callback_query", async (query) => {
 
     const exampleLine = `${formatNumberValue(c.rate)} ${formatNumberValue(c.new_rate)} ${formatNumberValue(c.spam_rate)} ${Number(c.total_capacity) || 0}`;
 
-    await sendInstant(
+    return sendInstant(
       ADMIN_ID,
       `✏️ *${toStylishTitle(`${c.flag || "🌍"} ${c.country_name}`)}*\n` +
         `━━━━━━━━━━━━━━━━━━━━\n` +
@@ -3497,61 +3482,35 @@ bot.on("callback_query", async (query) => {
         `\`${exampleLine}\``,
       kb,
     );
-    return bot.answerCallbackQuery(query.id);
   }
 
   if (data === "wd_history") {
-    await sendUserWithdrawHistory(clickerChatId);
-    return bot.answerCallbackQuery(query.id);
+    return sendUserWithdrawHistory(clickerChatId);
   } else if (data === "adm_toggle_bot") {
-    if (Number(clickerId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
     const currentBotActive = await getBotActiveStatus(true);
-    const nextBotActive = !currentBotActive;
-    await setBotActiveStatus(nextBotActive);
-    await sendAdminDashboardMenu(ADMIN_ID);
-    return bot.answerCallbackQuery(query.id, {
-      text: nextBotActive
-        ? "🟢 Bot ON করা হয়েছে (Live)"
-        : "🔴 Bot OFF করা হয়েছে (Maintenance)",
-    });
+    await setBotActiveStatus(!currentBotActive);
+    return sendAdminDashboardMenu(ADMIN_ID);
   } else if (data === "adm_toggle_withdraw") {
-    if (Number(clickerId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
     const currentStatus = await getWithdrawSystemEnabled(true);
-    const nextStatus = !currentStatus;
-    await setWithdrawSystemEnabled(nextStatus);
-    await sendAdminDashboardMenu(ADMIN_ID);
-    return bot.answerCallbackQuery(query.id, {
-      text: nextStatus
-        ? "Withdraw System ON করা হয়েছে"
-        : "Withdraw System OFF করা হয়েছে",
-    });
+    await setWithdrawSystemEnabled(!currentStatus);
+    return sendAdminDashboardMenu(ADMIN_ID);
   } else if (data === "adm_set_rate") {
-    if (Number(clickerId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
-    await promptAccountRateInput(ADMIN_ID);
-    return bot.answerCallbackQuery(query.id);
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
+    return promptAccountRateInput(ADMIN_ID);
   } else if (data === "adm_set_hold_hours") {
-    if (Number(clickerId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
-    await promptHoldHoursInput(ADMIN_ID);
-    return bot.answerCallbackQuery(query.id);
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
+    return promptHoldHoursInput(ADMIN_ID);
   } else if (data === "adm_set_verify_sec") {
-    if (Number(clickerId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
-    await promptVerifySecondsInput(ADMIN_ID);
-    return bot.answerCallbackQuery(query.id);
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
+    return promptVerifySecondsInput(ADMIN_ID);
   } else if (data === "batch_ok_all_remaining") {
-    if (Number(clickerId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
 
     const res = await manuallyApproveAllRemainingPending();
     if (!res.ok) {
-      return bot.answerCallbackQuery(query.id, {
-        text: res.message,
-        show_alert: true,
-      });
+      return sendInstant(ADMIN_ID, `⚠️ ${res.message}`, kb);
     }
 
     const activePendingUsers = res.userSummaries.filter(
@@ -3575,28 +3534,20 @@ bot.on("callback_query", async (query) => {
       `🕒 *Time:* _${timeInfo.fullDateTime}_\n\n` +
       `${breakdownLines}`;
 
-    await bot
+    return bot
       .editMessageText(doneMsg, {
         chat_id: ADMIN_ID,
         message_id: query.message.message_id,
         parse_mode: "Markdown",
       })
       .catch(() => sendInstant(ADMIN_ID, doneMsg, kb));
-
-    return bot.answerCallbackQuery(query.id, {
-      text: `${res.totalApproved}টি নম্বর Success ও ইউজারদের রিপোর্ট পাঠানো হয়েছে`,
-    });
   } else if (data.startsWith("batch_ok_")) {
-    if (Number(clickerId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
     const [, , targetUidStr, limitStr] = data.split("_");
     const limitVal = Number(limitStr) > 0 ? Number(limitStr) : null;
     const res = await manuallyApproveUserBatch(Number(targetUidStr), limitVal);
     if (!res.ok) {
-      return bot.answerCallbackQuery(query.id, {
-        text: res.message,
-        show_alert: true,
-      });
+      return sendInstant(ADMIN_ID, `⚠️ ${res.message}`, kb);
     }
     const timeInfo = getDhakaTimeInfo();
     const doneMsg =
@@ -3608,26 +3559,19 @@ bot.on("callback_query", async (query) => {
       `💳 *New Balance:* *${formatAmount(res.nextNewBalance)}*\n` +
       `💰 *Wallet Balance:* *${formatAmount(res.nextWalletBalance)}*\n` +
       `🕒 *Time:* _${timeInfo.fullDateTime}_`;
-    await bot
+    return bot
       .editMessageText(doneMsg, {
         chat_id: ADMIN_ID,
         message_id: query.message.message_id,
         parse_mode: "Markdown",
       })
       .catch(() => sendInstant(ADMIN_ID, doneMsg, kb));
-    return bot.answerCallbackQuery(query.id, {
-      text: `${res.approvedCount}টি নম্বর Success করা হয়েছে`,
-    });
   } else if (data.startsWith("manual_ok_")) {
-    if (Number(clickerId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
     const [, , reportIdStr] = data.split("_");
     const res = await manuallyApprovePendingReport(Number(reportIdStr));
     if (!res.ok) {
-      return bot.answerCallbackQuery(query.id, {
-        text: res.message,
-        show_alert: true,
-      });
+      return sendInstant(ADMIN_ID, `⚠️ ${res.message}`, kb);
     }
     const timeInfo = getDhakaTimeInfo();
     const doneMsg =
@@ -3638,33 +3582,25 @@ bot.on("callback_query", async (query) => {
       `${highlightNumberBlock(res.report.report_number || "N/A")}` +
       `💵 *Added:* *${formatAmount(res.earnedRate)}*\n` +
       `🕒 *Time:* _${timeInfo.fullDateTime}_`;
-    await bot
+    return bot
       .editMessageText(doneMsg, {
         chat_id: ADMIN_ID,
         message_id: query.message.message_id,
         parse_mode: "Markdown",
       })
       .catch(() => sendInstant(ADMIN_ID, doneMsg, kb));
-    return bot.answerCallbackQuery(query.id, {
-      text: "Final Success সম্পন্ন হয়েছে",
-    });
   } else if (data === "adm_broadcast") {
-    if (Number(clickerId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
-    await promptBroadcastInput(ADMIN_ID);
-    return bot.answerCallbackQuery(query.id);
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
+    return promptBroadcastInput(ADMIN_ID);
   } else if (data === "adm_all_user_report") {
-    if (Number(clickerId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
-    await sendAllUserReportMenu(ADMIN_ID);
-    return bot.answerCallbackQuery(query.id);
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
+    return sendAllUserReportMenu(ADMIN_ID);
   } else if (
     data === "allrep_daily" ||
     data === "allrep_monthly" ||
     data === "allrep_lifetime"
   ) {
-    if (Number(clickerId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
 
     const timeInfo = getDhakaTimeInfo();
     const [holdHours, repRes, usersRes] = await Promise.all([
@@ -3679,10 +3615,9 @@ bot.on("callback_query", async (query) => {
       supabase.from("name_verifications").select("chat_id, full_name"),
     ]);
 
-    if (repRes.error)
-      return bot.answerCallbackQuery(query.id, {
-        text: "রিপোর্ট লোড করা যায়নি।",
-      });
+    if (repRes.error) {
+      return sendInstant(ADMIN_ID, "❌ রিপোর্ট লোড করা যায়নি।", kb);
+    }
 
     const usersMap = {};
     for (const u of usersRes.data || []) {
@@ -3704,77 +3639,51 @@ bot.on("callback_query", async (query) => {
       holdHours,
     );
 
-    await sendInstant(ADMIN_ID, reportText, kb);
-    return bot.answerCallbackQuery(query.id);
+    return sendInstant(ADMIN_ID, reportText, kb);
   } else if (data === "adm_wd_list") {
-    if (Number(clickerId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
-    await bot.answerCallbackQuery(query.id);
-    await sendWithdrawRequestsList(ADMIN_ID, "PENDING");
-    return;
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
+    return sendWithdrawRequestsList(ADMIN_ID, "PENDING");
   } else if (data === "adm_wd_success") {
-    if (Number(clickerId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
-    await bot.answerCallbackQuery(query.id);
-    await sendWithdrawRequestsList(ADMIN_ID, "SUCCESS");
-    return;
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
+    return sendWithdrawRequestsList(ADMIN_ID, "SUCCESS");
   } else if (data === "adm_wd_reject") {
-    if (Number(clickerId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
-    await bot.answerCallbackQuery(query.id);
-    await sendWithdrawRequestsList(ADMIN_ID, "REJECTED");
-    return;
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
+    return sendWithdrawRequestsList(ADMIN_ID, "REJECTED");
   } else if (data === "adm_user_balances") {
-    if (Number(clickerId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
-    await sendUserBalancesBreakdown(ADMIN_ID);
-    return bot.answerCallbackQuery(query.id);
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
+    return sendUserBalancesBreakdown(ADMIN_ID);
   } else if (data === "adm_user_info") {
-    if (Number(clickerId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
-    await promptUserInfoLookup(ADMIN_ID);
-    return bot.answerCallbackQuery(query.id);
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
+    return promptUserInfoLookup(ADMIN_ID);
   } else if (data === "adm_all_users") {
-    if (Number(clickerId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
-    await sendAllVerifiedUsersList(ADMIN_ID);
-    return bot.answerCallbackQuery(query.id);
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
+    return sendAllVerifiedUsersList(ADMIN_ID);
   } else if (data.startsWith("usr_view_")) {
-    if (Number(clickerId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
     const targetId = Number(data.split("_")[2]);
-    await sendUserInfoCard(ADMIN_ID, targetId);
-    return bot.answerCallbackQuery(query.id);
+    return sendUserInfoCard(ADMIN_ID, targetId);
   } else if (data === "search_pending_num") {
-    if (Number(clickerId) !== Number(ADMIN_ID)) {
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
-    }
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
     await upsertUserState(ADMIN_ID, { step: "ADMIN_AWAITING_PENDING_SEARCH" });
-    await sendInstant(
+    return sendInstant(
       ADMIN_ID,
       `🔍 *${toStylishTitle("Search Pending Number")}*\n` +
         `━━━━━━━━━━━━━━━━━━━━\n` +
         `যে নম্বরটি খুঁজতে চান তা লিখে পাঠান (পুরো নম্বর বা শেষের কয়েকটি ডিজিট দিলেও হবে):`,
       kb,
     );
-    return bot.answerCallbackQuery(query.id);
   } else if (data.startsWith("ask_freeze_")) {
-    if (Number(clickerId) !== Number(ADMIN_ID)) {
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
-    }
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
     const [, , reportIdStr, targetUserIdStr] = data.split("_");
-    await sendFreezeConfirmationPrompt(
+    return sendFreezeConfirmationPrompt(
       ADMIN_ID,
       Number(reportIdStr),
       Number(targetUserIdStr),
     );
-    return bot.answerCallbackQuery(query.id);
   } else if (data.startsWith("cancel_freeze_")) {
-    if (Number(clickerId) !== Number(ADMIN_ID)) {
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
-    }
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
     const [, , reportIdStr] = data.split("_");
-    await bot
+    return bot
       .editMessageText(
         `✖️ *${toStylishTitle("Freeze Cancelled")}*\n━━━━━━━━━━━━━━━━━━━━\nReport ID \`${reportIdStr}\` ফ্রোজেন করা বাতিল করা হয়েছে।`,
         {
@@ -3784,28 +3693,14 @@ bot.on("callback_query", async (query) => {
         },
       )
       .catch(() => {});
-    return bot.answerCallbackQuery(query.id, { text: "বাতিল করা হয়েছে" });
   } else if (data.startsWith("freeze_26h_")) {
-    if (Number(clickerId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
 
     const [, , reportIdStr, targetUserIdStr] = data.split("_");
     const reportId = Number(reportIdStr);
     const targetUserId = Number(targetUserIdStr);
     const report = await getReportById(reportId);
-
-    if (!report) {
-      return bot.answerCallbackQuery(query.id, {
-        text: "রিপোর্ট খুঁজে পাওয়া যায়নি।",
-        show_alert: true,
-      });
-    }
-
-    if (report.status === "FROZEN") {
-      return bot.answerCallbackQuery(query.id, {
-        text: "ইতিমধ্যেই Frozen করা হয়েছে।",
-      });
-    }
+    if (!report || report.status === "FROZEN") return;
 
     const timeInfo = getDhakaTimeInfo();
     const numVal = report.report_number || "N/A";
@@ -3813,20 +3708,6 @@ bot.on("callback_query", async (query) => {
 
     await updateReportById(reportId, { status: "FROZEN" });
     const pending26hInfo = await getPending26hInfo(targetUserId);
-
-    bot
-      .sendMessage(
-        targetUserId,
-        `🧊 *${toStylishTitle("Account Frozen Alert")}*\n` +
-          `━━━━━━━━━━━━━━━━━━━━\n` +
-          `📱 *Number:* \`${numVal}\`\n` +
-          `🔢 *Digit:* \`${digVal}\`\n` +
-          `🕒 *Time:* _${timeInfo.fullDateTime}_\n` +
-          `⏳ *Remaining Pending:* *${pending26hInfo.count}*\n\n` +
-          `৪৮ ঘণ্টার রিভিউ সময়ের মধ্যে আপনার এই নম্বরটি নষ্ট/ফ্রোজেন হিসেবে চিহ্নিত হয়েছে। আপনি *📊 Report Check* থেকে এটি দেখতে পারবেন।`,
-        { parse_mode: "Markdown", ...getKeyboardForChat(targetUserId) },
-      )
-      .catch(() => {});
 
     const doneText =
       `🧊 *${toStylishTitle("Marked as Frozen")}*\n` +
@@ -3836,23 +3717,34 @@ bot.on("callback_query", async (query) => {
       `${highlightNumberBlock(numVal)}` +
       `🕒 *Time:* _${timeInfo.fullDateTime}_`;
 
-    await bot
-      .editMessageText(doneText, {
-        chat_id: ADMIN_ID,
-        message_id: query.message.message_id,
-        parse_mode: "Markdown",
-      })
-      .catch(() => sendInstant(ADMIN_ID, doneText, kb));
-
-    return bot.answerCallbackQuery(query.id, { text: "Frozen করা হয়েছে" });
+    await Promise.all([
+      bot
+        .sendMessage(
+          targetUserId,
+          `🧊 *${toStylishTitle("Account Frozen Alert")}*\n` +
+            `━━━━━━━━━━━━━━━━━━━━\n` +
+            `📱 *Number:* \`${numVal}\`\n` +
+            `🔢 *Digit:* \`${digVal}\`\n` +
+            `🕒 *Time:* _${timeInfo.fullDateTime}_\n` +
+            `⏳ *Remaining Pending:* *${pending26hInfo.count}*\n\n` +
+            `৪৮ ঘণ্টার রিভিউ সময়ের মধ্যে আপনার এই নম্বরটি নষ্ট/ফ্রোজেন হিসেবে চিহ্নিত হয়েছে। আপনি *📊 Report Check* থেকে এটি দেখতে পারবেন।`,
+          { parse_mode: "Markdown", ...getKeyboardForChat(targetUserId) },
+        )
+        .catch(() => {}),
+      bot
+        .editMessageText(doneText, {
+          chat_id: ADMIN_ID,
+          message_id: query.message.message_id,
+          parse_mode: "Markdown",
+        })
+        .catch(() => sendInstant(ADMIN_ID, doneText, kb)),
+    ]);
+    return;
   } else if (data.startsWith("verify_")) {
     const targetUserId = Number(data.split("_")[1]);
     const userRecord = await getUserState(targetUserId);
     const verifiedName = userRecord?.full_name || "User";
-
-    if (userRecord?.step === "VERIFIED") {
-      return bot.answerCallbackQuery(query.id, { text: "ইতিমধ্যেই ভেরিফাইড।" });
-    }
+    if (userRecord?.step === "VERIFIED") return;
 
     await upsertUserState(targetUserId, {
       full_name: verifiedName,
@@ -3862,21 +3754,25 @@ bot.on("callback_query", async (query) => {
       wallet_balance: Number(userRecord?.wallet_balance) || 0,
     });
 
-    bot.sendMessage(
-      targetUserId,
-      `🎉 *${toStylishTitle("Verified Successfully")}*\n━━━━━━━━━━━━━━━━━━━━\nঅভিনন্দন *${escapeMarkdownText(verifiedName)}*! আপনার অ্যাকাউন্টটি সফলভাবে ভেরিফাইড হয়েছে। এখন আপনি সরাসরি *Number* লিখে রিপোর্ট জমা দিতে পারবেন।`,
-      { parse_mode: "Markdown", ...getKeyboardForChat(targetUserId) },
-    );
-
-    bot.editMessageText(
-      `✅ ইউজার (${targetUserId}) - "${verifiedName}" সফলভাবে ভেরিফাইড হয়েছেন।`,
-      {
-        chat_id: ADMIN_ID,
-        message_id: query.message.message_id,
-      },
-    );
-
-    bot.answerCallbackQuery(query.id, { text: "ভেরিফিকেশন সম্পন্ন" });
+    await Promise.all([
+      bot
+        .sendMessage(
+          targetUserId,
+          `🎉 *${toStylishTitle("Verified Successfully")}*\n━━━━━━━━━━━━━━━━━━━━\nঅভিনন্দন *${escapeMarkdownText(verifiedName)}*! আপনার অ্যাকাউন্টটি সফলভাবে ভেরিফাইড হয়েছে। এখন আপনি সরাসরি *Number* লিখে রিপোর্ট জমা দিতে পারবেন।`,
+          { parse_mode: "Markdown", ...getKeyboardForChat(targetUserId) },
+        )
+        .catch(() => {}),
+      bot
+        .editMessageText(
+          `✅ ইউজার (${targetUserId}) - "${verifiedName}" সফলভাবে ভেরিফাইড হয়েছেন।`,
+          {
+            chat_id: ADMIN_ID,
+            message_id: query.message.message_id,
+          },
+        )
+        .catch(() => {}),
+    ]);
+    return;
   } else if (data.startsWith("senddigit_")) {
     const [, reportIdStr, userIdStr] = data.split("_");
     const reportId = Number(reportIdStr);
@@ -3896,27 +3792,30 @@ bot.on("callback_query", async (query) => {
         active_report_id: reportId,
         active_report_number: reportNumber,
       }),
-      bot.sendMessage(
-        targetUserId,
-        `🔐 *${toStylishTitle("Digit Verification Required")}*\n━━━━━━━━━━━━━━━━━━━━\n📱 *Number:* \`${reportNumber}\`\n\n_অনুগ্রহ করে এই মেসেজে Reply করে আপনার নির্ধারিত ডিজিট বা OTP পাঠান।_`,
-        { parse_mode: "Markdown", ...digitForceReply },
-      ),
-      bot.editMessageText(
-        `📤 *${toStylishTitle("Digit Requested")}*\n` +
-          `━━━━━━━━━━━━━━━━━━━━\n` +
-          `🆔 *Report ID:* \`${reportId}\`\n` +
-          `👤 *Name:* *${escapeMarkdownText(targetTgName)}*\n` +
-          `🆔 *TG ID:* \`${targetUserId}\`` +
-          `${highlightNumberBlock(reportNumber)}`,
-        {
-          chat_id: ADMIN_ID,
-          message_id: query.message.message_id,
-          parse_mode: "Markdown",
-        },
-      ),
+      bot
+        .sendMessage(
+          targetUserId,
+          `🔐 *${toStylishTitle("Digit Verification Required")}*\n━━━━━━━━━━━━━━━━━━━━\n📱 *Number:* \`${reportNumber}\`\n\n_অনুগ্রহ করে এই মেসেজে Reply করে আপনার নির্ধারিত ডিজিট বা OTP পাঠান।_`,
+          { parse_mode: "Markdown", ...digitForceReply },
+        )
+        .catch(() => {}),
+      bot
+        .editMessageText(
+          `📤 *${toStylishTitle("Digit Requested")}*\n` +
+            `━━━━━━━━━━━━━━━━━━━━\n` +
+            `🆔 *Report ID:* \`${reportId}\`\n` +
+            `👤 *Name:* *${escapeMarkdownText(targetTgName)}*\n` +
+            `🆔 *TG ID:* \`${targetUserId}\`` +
+            `${highlightNumberBlock(reportNumber)}`,
+          {
+            chat_id: ADMIN_ID,
+            message_id: query.message.message_id,
+            parse_mode: "Markdown",
+          },
+        )
+        .catch(() => {}),
     ]);
-
-    bot.answerCallbackQuery(query.id);
+    return;
   } else if (data.startsWith("rejectnum_")) {
     const [, reportIdStr, userIdStr] = data.split("_");
     const reportId = Number(reportIdStr);
@@ -3926,11 +3825,7 @@ bot.on("callback_query", async (query) => {
       getUserState(targetUserId),
     ]);
 
-    if (report?.status === "NUMBER_REJECTED") {
-      return bot.answerCallbackQuery(query.id, {
-        text: "এই নম্বরটি ইতিমধ্যেই Reject করা হয়েছে।",
-      });
-    }
+    if (report?.status === "NUMBER_REJECTED") return;
 
     const effectiveUserId = Number(report?.chat_id || targetUserId);
     const targetTgName =
@@ -3961,27 +3856,24 @@ bot.on("callback_query", async (query) => {
           { parse_mode: "Markdown", ...getKeyboardForChat(effectiveUserId) },
         )
         .catch(() => {}),
-      bot.editMessageText(
-        `🚫 *${toStylishTitle("Number Rejected")}*\n` +
-          `━━━━━━━━━━━━━━━━━━━━\n` +
-          `🆔 *Report ID:* \`${reportId}\`\n` +
-          `👤 *Name:* *${escapeMarkdownText(targetTgName)}*\n` +
-          `🆔 *TG ID:* \`${effectiveUserId}\`\n` +
-          `${restoredLine}` +
-          `${highlightNumberBlock(reportNumber)}`,
-        {
-          chat_id: ADMIN_ID,
-          message_id: query.message.message_id,
-          parse_mode: "Markdown",
-        },
-      ),
+      bot
+        .editMessageText(
+          `🚫 *${toStylishTitle("Number Rejected")}*\n` +
+            `━━━━━━━━━━━━━━━━━━━━\n` +
+            `🆔 *Report ID:* \`${reportId}\`\n` +
+            `👤 *Name:* *${escapeMarkdownText(targetTgName)}*\n` +
+            `🆔 *TG ID:* \`${effectiveUserId}\`\n` +
+            `${restoredLine}` +
+            `${highlightNumberBlock(reportNumber)}`,
+          {
+            chat_id: ADMIN_ID,
+            message_id: query.message.message_id,
+            parse_mode: "Markdown",
+          },
+        )
+        .catch(() => {}),
     ]);
-
-    bot.answerCallbackQuery(query.id, {
-      text: restoredCountry
-        ? `Rejected & ${restoredCountry.country_name} Capacity +1`
-        : "Number Rejected",
-    });
+    return;
   } else if (data.startsWith("digitsuccess_")) {
     const parts = data.split("_");
     const reportId = Number(parts[1] || 0);
@@ -4007,9 +3899,7 @@ bot.on("callback_query", async (query) => {
       report?.status === "PENDING_26H" ||
       report?.status === "DIGIT_SUCCESS"
     ) {
-      return bot.answerCallbackQuery(query.id, {
-        text: "ইতিমধ্যেই প্রসেস করা হয়েছে।",
-      });
+      return;
     }
 
     const matchedCountry =
@@ -4137,28 +4027,29 @@ bot.on("callback_query", async (query) => {
       }, verifySeconds * 1000);
     }
 
-    bot.editMessageText(
-      `✅ *${toStylishTitle("Success Submitted")}*\n` +
-        `━━━━━━━━━━━━━━━━━━━━\n` +
-        `🆔 *Report ID:* \`${reportId}\`\n` +
-        `👤 *Name:* *${escapeMarkdownText(targetTgName)}*\n` +
-        `🆔 *TG ID:* \`${targetUserId}\`` +
-        `${highlightNumberBlock(numberVal)}` +
-        `${highlightSuccessBox("SUCCESS")}` +
-        `🔢 *Digit:* \`${digitVal}\`\n` +
-        `💵 *Rate:* *${formatAmount(earnedRate)}*\n` +
-        `⏱️ *Verify Wait:* *${verifySeconds}s*\n` +
-        `🕒 *Time:* _${timeInfo.fullDateTime}_\n` +
-        `🏆 *Success Count:* *${currentSuccessCount}*\n` +
-        `⏳ *${formatNumberValue(activeHoldHours)}h Pending:* *${pending26hInfo.count}* (*${pending26hInfo.remainingText}*)`,
-      {
-        chat_id: ADMIN_ID,
-        message_id: query.message.message_id,
-        parse_mode: "Markdown",
-      },
-    );
-
-    bot.answerCallbackQuery(query.id, { text: "Success হিসেবে জমা হয়েছে" });
+    await bot
+      .editMessageText(
+        `✅ *${toStylishTitle("Success Submitted")}*\n` +
+          `━━━━━━━━━━━━━━━━━━━━\n` +
+          `🆔 *Report ID:* \`${reportId}\`\n` +
+          `👤 *Name:* *${escapeMarkdownText(targetTgName)}*\n` +
+          `🆔 *TG ID:* \`${targetUserId}\`` +
+          `${highlightNumberBlock(numberVal)}` +
+          `${highlightSuccessBox("SUCCESS")}` +
+          `🔢 *Digit:* \`${digitVal}\`\n` +
+          `💵 *Rate:* *${formatAmount(earnedRate)}*\n` +
+          `⏱️ *Verify Wait:* *${verifySeconds}s*\n` +
+          `🕒 *Time:* _${timeInfo.fullDateTime}_\n` +
+          `🏆 *Success Count:* *${currentSuccessCount}*\n` +
+          `⏳ *${formatNumberValue(activeHoldHours)}h Pending:* *${pending26hInfo.count}* (*${pending26hInfo.remainingText}*)`,
+        {
+          chat_id: ADMIN_ID,
+          message_id: query.message.message_id,
+          parse_mode: "Markdown",
+        },
+      )
+      .catch(() => {});
+    return;
   } else if (data.startsWith("digitreject_")) {
     const [, reportIdStr, userIdStr] = data.split("_");
     const reportId = Number(reportIdStr);
@@ -4181,36 +4072,35 @@ bot.on("callback_query", async (query) => {
         active_report_id: reportId,
         active_report_number: numberVal,
       }),
-      bot.sendMessage(
-        targetUserId,
-        `❌ *${toStylishTitle("Digit Rejected")}*\n━━━━━━━━━━━━━━━━━━━━\n📱 *Number:* \`${numberVal}\`\n🔢 *Submitted Digit:* \`${digitVal}\`\n🕒 *Time:* _${createTimeStr}_\n\n_অনুগ্রহ করে এই মেসেজে Reply করে উক্ত নম্বরের জন্য সঠিক ডিজিট বা OTP পুনরায় পাঠান।_`,
-        { parse_mode: "Markdown", ...digitForceReply },
-      ),
-      bot.editMessageText(
-        `🚫 *${toStylishTitle("Digit Rejected")}*\n` +
-          `━━━━━━━━━━━━━━━━━━━━\n` +
-          `🆔 *Report ID:* \`${reportId}\`\n` +
-          `👤 *Name:* *${escapeMarkdownText(targetTgName)}*\n` +
-          `🆔 *TG ID:* \`${targetUserId}\`` +
-          `${highlightNumberBlock(numberVal)}` +
-          `🔢 *Rejected Digit:* \`${digitVal}\`\n` +
-          `🕒 *Time:* _${createTimeStr}_`,
-        {
-          chat_id: ADMIN_ID,
-          message_id: query.message.message_id,
-          parse_mode: "Markdown",
-        },
-      ),
+      bot
+        .sendMessage(
+          targetUserId,
+          `❌ *${toStylishTitle("Digit Rejected")}*\n━━━━━━━━━━━━━━━━━━━━\n📱 *Number:* \`${numberVal}\`\n🔢 *Submitted Digit:* \`${digitVal}\`\n🕒 *Time:* _${createTimeStr}_\n\n_অনুগ্রহ করে এই মেসেজে Reply করে উক্ত নম্বরের জন্য সঠিক ডিজিট বা OTP পুনরায় পাঠান।_`,
+          { parse_mode: "Markdown", ...digitForceReply },
+        )
+        .catch(() => {}),
+      bot
+        .editMessageText(
+          `🚫 *${toStylishTitle("Digit Rejected")}*\n` +
+            `━━━━━━━━━━━━━━━━━━━━\n` +
+            `🆔 *Report ID:* \`${reportId}\`\n` +
+            `👤 *Name:* *${escapeMarkdownText(targetTgName)}*\n` +
+            `🆔 *TG ID:* \`${targetUserId}\`` +
+            `${highlightNumberBlock(numberVal)}` +
+            `🔢 *Rejected Digit:* \`${digitVal}\`\n` +
+            `🕒 *Time:* _${createTimeStr}_`,
+          {
+            chat_id: ADMIN_ID,
+            message_id: query.message.message_id,
+            parse_mode: "Markdown",
+          },
+        )
+        .catch(() => {}),
     ]);
-
-    bot.answerCallbackQuery(query.id);
+    return;
   } else if (data === "rep_all_pending") {
-    if (Number(clickerId) !== Number(ADMIN_ID)) {
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
-    }
-
-    await sendPendingNumbersList(ADMIN_ID, null);
-    return bot.answerCallbackQuery(query.id);
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
+    return sendPendingNumbersList(ADMIN_ID, null);
   } else if (data.startsWith("rep_")) {
     const timeInfo = getDhakaTimeInfo();
     const currentMonthKey = timeInfo.reportMonth;
@@ -4231,10 +4121,9 @@ bot.on("callback_query", async (query) => {
         .eq("chat_id", clickerChatId),
     ]);
 
-    if (repRes.error)
-      return bot.answerCallbackQuery(query.id, {
-        text: "রিপোর্ট লোড করা যায়নি।",
-      });
+    if (repRes.error) {
+      return sendInstant(clickerChatId, "❌ রিপোর্ট লোড করা যায়নি।", kb);
+    }
 
     const withdrawalMap = {};
     for (const w of wRes.data || []) {
@@ -4257,12 +4146,11 @@ bot.on("callback_query", async (query) => {
         currentHoldHours,
         isAdminClicker,
       );
-      await sendInstant(
+      return sendInstant(
         clickerChatId,
         formatted.text,
         formatted.keyboard || kb,
       );
-      return bot.answerCallbackQuery(query.id);
     }
 
     if (data === "rep_curmonth") {
@@ -4276,12 +4164,11 @@ bot.on("callback_query", async (query) => {
         currentHoldHours,
         isAdminClicker,
       );
-      await sendInstant(
+      return sendInstant(
         clickerChatId,
         formatted.text,
         formatted.keyboard || kb,
       );
-      return bot.answerCallbackQuery(query.id);
     }
 
     if (data === "rep_prevmonth") {
@@ -4295,20 +4182,15 @@ bot.on("callback_query", async (query) => {
         currentHoldHours,
         isAdminClicker,
       );
-      await sendInstant(
+      return sendInstant(
         clickerChatId,
         formatted.text,
         formatted.keyboard || kb,
       );
-      return bot.answerCallbackQuery(query.id);
     }
   } else if (data === "wd_start") {
     const isOpen = await getWithdrawSystemEnabled();
     if (!isOpen) {
-      await bot.answerCallbackQuery(query.id, {
-        text: "বর্তমানে Withdraw বন্ধ রয়েছে।",
-        show_alert: true,
-      });
       return sendWithdrawClosedNotice(clickerChatId);
     }
 
@@ -4317,13 +4199,14 @@ bot.on("callback_query", async (query) => {
     const balance = summary.walletBalance;
 
     if (availCount <= 0 || balance <= 0) {
-      return bot.answerCallbackQuery(query.id, {
-        text: "বর্তমানে উইথড্র করার মতো কোনো উপলব্ধ ব্যালেন্স নেই।",
-        show_alert: true,
-      });
+      return sendInstant(
+        clickerChatId,
+        "⚠️ বর্তমানে উইথড্র করার মতো কোনো উপলব্ধ ব্যালেন্স নেই।",
+        kb,
+      );
     }
 
-    await sendInstant(
+    return sendInstant(
       clickerChatId,
       `🟡 *${toStylishTitle("Select Payment Method")}*\n━━━━━━━━━━━━━━━━━━━━\n🔢 *Count:* *${availCount}*\n💰 *Wallet Balance:* *${formatAmount(balance)}*\n\n_উইথড্র প্রক্রিয়া শুরু করতে নিচের *Binance* অপশনটি নির্বাচন করুন:_`,
       {
@@ -4334,14 +4217,9 @@ bot.on("callback_query", async (query) => {
         },
       },
     );
-    return bot.answerCallbackQuery(query.id);
   } else if (data === "wd_method_binance") {
     const isOpen = await getWithdrawSystemEnabled();
     if (!isOpen) {
-      await bot.answerCallbackQuery(query.id, {
-        text: "বর্তমানে Withdraw বন্ধ রয়েছে।",
-        show_alert: true,
-      });
       return sendWithdrawClosedNotice(clickerChatId);
     }
 
@@ -4350,26 +4228,24 @@ bot.on("callback_query", async (query) => {
     const balance = summary.walletBalance;
 
     if (availCount <= 0 || balance <= 0) {
-      return bot.answerCallbackQuery(query.id, {
-        text: "বর্তমানে উইথড্র করার মতো কোনো ব্যালেন্স নেই।",
-        show_alert: true,
-      });
+      return sendInstant(
+        clickerChatId,
+        "⚠️ বর্তমানে উইথড্র করার মতো কোনো ব্যালেন্স নেই।",
+        kb,
+      );
     }
 
     await upsertUserState(clickerChatId, { step: "AWAITING_BINANCE_ID" });
-    await sendInstant(
+    return sendInstant(
       clickerChatId,
       `🟡 *${toStylishTitle("Binance Withdraw")}*\n━━━━━━━━━━━━━━━━━━━━\n🔢 *Count:* *${availCount}*\n💰 *Amount:* *${formatAmount(balance)}*\n\nঅনুগ্রহ করে আপনার সঠিক *Binance User / Pay ID* লিখে পাঠান:`,
       kb,
     );
-    return bot.answerCallbackQuery(query.id);
   } else if (data.startsWith("wd_approve_")) {
-    if (Number(clickerId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
     const withdrawalId = Number(data.split("_")[2]);
     const wdRecord = await getWithdrawalById(withdrawalId);
-    if (!wdRecord || wdRecord.status === "SUCCESS")
-      return bot.answerCallbackQuery(query.id);
+    if (!wdRecord || wdRecord.status === "SUCCESS") return;
 
     const timeInfo = getDhakaTimeInfo();
     const userState = await getUserState(wdRecord.chat_id, false);
@@ -4407,17 +4283,12 @@ bot.on("callback_query", async (query) => {
         withdrawalId,
       ),
     ]);
-
-    return bot.answerCallbackQuery(query.id, {
-      text: "Withdraw সম্পন্ন হয়েছে",
-    });
+    return;
   } else if (data.startsWith("wd_reject_")) {
-    if (Number(clickerId) !== Number(ADMIN_ID))
-      return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
     const withdrawalId = Number(data.split("_")[2]);
     const wdRecord = await getWithdrawalById(withdrawalId);
-    if (!wdRecord || wdRecord.status === "REJECTED")
-      return bot.answerCallbackQuery(query.id);
+    if (!wdRecord || wdRecord.status === "REJECTED") return;
 
     const timeInfo = getDhakaTimeInfo();
     const userState = await getUserState(wdRecord.chat_id, false);
@@ -4461,8 +4332,7 @@ bot.on("callback_query", async (query) => {
         withdrawalId,
       ),
     ]);
-
-    return bot.answerCallbackQuery(query.id, { text: "Withdraw বাতিল হয়েছে" });
+    return;
   }
 });
 
