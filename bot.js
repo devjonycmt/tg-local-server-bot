@@ -3,11 +3,8 @@ require("dotenv").config();
 const TelegramBot = require("node-telegram-bot-api");
 const { createClient } = require("@supabase/supabase-js");
 
-// Telegram Config (.env অথবা Hosting Environment Variables থেকে নেওয়া হবে)
 const token = process.env.BOT_TOKEN;
 const ADMIN_ID = Number(process.env.ADMIN_ID);
-
-// Supabase Config
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_KEY = process.env.SUPABASE_KEY;
 
@@ -21,19 +18,35 @@ if (!token || !ADMIN_ID || !SUPABASE_URL || !SUPABASE_KEY) {
 const DEFAULT_HOLD_HOURS = 48;
 const DEFAULT_VERIFY_SECONDS = 600;
 
+// Fast In-Memory Caches
 let inMemoryHoldHours = DEFAULT_HOLD_HOURS;
 let inMemoryVerifySeconds = DEFAULT_VERIFY_SECONDS;
 let cachedWorkRate = null;
 let cachedBotActive = null;
-let lastBotActiveFetchMs = 0;
-let lastRateFetchMs = 0;
-let lastHoldFetchMs = 0;
-let lastVerifySecFetchMs = 0;
+let cachedWithdrawEnabled = null;
+let cachedCountries = null;
+let cachedSettingsRow = null;
 
-const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
-const bot = new TelegramBot(token, { polling: true });
+let lastSettingsFetchMs = 0;
+let lastCountriesFetchMs = 0;
 
-// বাধ্যতামূলক Group ও Channel লিস্ট
+const userStateCache = new Map();
+const USER_CACHE_TTL_MS = 4000;
+const SETTINGS_CACHE_TTL_MS = 4000;
+const COUNTRIES_CACHE_TTL_MS = 5000;
+
+const supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
+  auth: { persistSession: false, autoRefreshToken: false },
+});
+
+const bot = new TelegramBot(token, {
+  polling: {
+    interval: 100,
+    autoStart: true,
+    params: { timeout: 25 },
+  },
+});
+
 const REQUIRED_CHATS = [
   {
     title: "𝗣𝗔𝗦𝗦𝗜𝗩𝗘ᵖᵃʸ - 𝗡𝗘𝗫𝗔",
@@ -63,7 +76,6 @@ process.on("uncaughtException", (err) => {
   console.error("Uncaught Exception:", err);
 });
 
-// UI Helper: সুন্দর Unicode Sans-Bold হেডিং ফরম্যাটার
 function toStylishTitle(str) {
   const map = {
     A: "𝗔",
@@ -135,13 +147,11 @@ function toStylishTitle(str) {
     .join("");
 }
 
-// Premium Number Highlight Helper (ওপরে ও নিচে লাইন ব্রেকসহ)
 function highlightNumberBlock(num) {
   const clean = String(num || "N/A").trim();
   return `\n📱 *Number:*\n╭──────────────╮\n┃  \`${clean}\`  ┃\n╰──────────────╯\n`;
 }
 
-// Premium Success Highlight Helper (আলাদা বক্সে SUCCESS স্ট্যাটাস)
 function highlightSuccessBox(label = "SUCCESS") {
   const clean = String(label || "SUCCESS").trim();
   return `\n✅ *${toStylishTitle(clean)}*\n╔══════════════╗\n║   🟢 *${clean}*   ║\n╚══════════════╝\n`;
@@ -172,50 +182,83 @@ function escapeUnderscoresForMarkdown(str) {
   return String(str ?? "").replace(/_/g, "\\_");
 }
 
-async function sendInstant(chatId, text, options = {}) {
+function sendInstant(chatId, text, options = {}) {
   return bot.sendMessage(chatId, text, {
     parse_mode: "Markdown",
     ...options,
   });
 }
 
-// Force Join Helper
+// Single consolidated settings fetcher to avoid multiple roundtrips
+async function getBotSettingsSnapshot(forceFresh = false) {
+  const now = Date.now();
+  if (
+    !forceFresh &&
+    cachedSettingsRow &&
+    now - lastSettingsFetchMs < SETTINGS_CACHE_TTL_MS
+  ) {
+    return cachedSettingsRow;
+  }
+
+  const { data, error } = await supabase
+    .from("bot_settings")
+    .select("*")
+    .eq("id", "default")
+    .maybeSingle();
+
+  lastSettingsFetchMs = now;
+
+  if (!error && data) {
+    cachedSettingsRow = data;
+    if (typeof data.bot_active === "boolean") cachedBotActive = data.bot_active;
+    if (typeof data.withdraw_enabled === "boolean")
+      cachedWithdrawEnabled = data.withdraw_enabled;
+    if (data.work_rate !== undefined && data.work_rate !== null) {
+      cachedWorkRate = Number(data.work_rate) || 0;
+    }
+    const h = Number(data.hold_hours);
+    if (!isNaN(h) && h > 0) inMemoryHoldHours = h;
+    const s = Number(data.verify_seconds ?? data.hold_seconds);
+    if (!isNaN(s) && s > 0) inMemoryVerifySeconds = Math.round(s);
+    return data;
+  }
+
+  return cachedSettingsRow || null;
+}
+
+// Force Join Helper (runs required chat checks in parallel)
 async function checkUserJoinedAllRequired(userId) {
   if (!REQUIRED_CHATS || REQUIRED_CHATS.length === 0) {
     return { ok: true, missing: [] };
   }
 
-  const missing = [];
   const allowedStatuses = new Set(["member", "administrator", "creator"]);
-
-  for (const item of REQUIRED_CHATS) {
-    try {
-      const member = await bot.getChatMember(item.chatId, userId);
-      if (!member || !allowedStatuses.has(member.status)) {
-        missing.push(item);
+  const results = await Promise.all(
+    REQUIRED_CHATS.map(async (item) => {
+      try {
+        const member = await bot.getChatMember(item.chatId, userId);
+        const ok = Boolean(member && allowedStatuses.has(member.status));
+        return { item, ok };
+      } catch (_) {
+        return { item, ok: false };
       }
-    } catch (_) {
-      missing.push(item);
-    }
-  }
+    }),
+  );
 
+  const missing = results.filter((r) => !r.ok).map((r) => r.item);
   return {
     ok: missing.length === 0,
     missing,
   };
 }
 
-async function sendForceJoinPrompt(chatId, missingList = REQUIRED_CHATS) {
-  const buttons = [];
-
-  for (const item of missingList) {
-    buttons.push([
-      {
-        text: sanitizeButtonText(`🔗 Join ${item.title}`),
-        url: item.url,
-      },
-    ]);
-  }
+function sendForceJoinPrompt(chatId, missingList = REQUIRED_CHATS) {
+  const buttons = missingList.map((item) => [
+    {
+      text: sanitizeButtonText(`🔗 Join ${item.title}`),
+      url: item.url,
+    },
+  ]);
 
   buttons.push([
     {
@@ -241,7 +284,6 @@ async function sendForceJoinPrompt(chatId, missingList = REQUIRED_CHATS) {
   );
 }
 
-// Submit Report বাটন ছাড়া কীবোর্ড লেআউট
 const mainKeyboard = {
   reply_markup: {
     keyboard: [
@@ -350,41 +392,23 @@ function formatRemainingDuration(diffMs) {
   return `${hours}h ${minutes}m`;
 }
 
-// Bot Maintenance On/Off Helper
 async function getBotActiveStatus(forceFresh = false) {
-  const now = Date.now();
-  if (
-    !forceFresh &&
-    cachedBotActive !== null &&
-    now - lastBotActiveFetchMs < 5000
-  ) {
+  const snap = await getBotSettingsSnapshot(forceFresh);
+  if (typeof snap?.bot_active === "boolean") {
+    cachedBotActive = snap.bot_active;
     return cachedBotActive;
   }
-
-  const { data, error } = await supabase
-    .from("bot_settings")
-    .select("*")
-    .eq("id", "default")
-    .single();
-
-  lastBotActiveFetchMs = now;
-
-  if (error && error.code !== "PGRST116") {
-    return cachedBotActive ?? true;
-  }
-
-  if (typeof data?.bot_active === "boolean") {
-    cachedBotActive = data.bot_active;
-    return cachedBotActive;
-  }
-
   return cachedBotActive ?? true;
 }
 
 async function setBotActiveStatus(active) {
   const cleanVal = Boolean(active);
   cachedBotActive = cleanVal;
-  lastBotActiveFetchMs = Date.now();
+  cachedSettingsRow = {
+    ...(cachedSettingsRow || { id: "default" }),
+    bot_active: cleanVal,
+  };
+  lastSettingsFetchMs = Date.now();
 
   const { error } = await supabase.from("bot_settings").upsert(
     {
@@ -411,29 +435,12 @@ function sendBotMaintenanceNotice(chatId) {
 }
 
 async function getHoldHours(forceFresh = false) {
-  const now = Date.now();
-  if (!forceFresh && now - lastHoldFetchMs < 10000) {
-    return inMemoryHoldHours || DEFAULT_HOLD_HOURS;
-  }
-
-  const { data, error } = await supabase
-    .from("bot_settings")
-    .select("*")
-    .eq("id", "default")
-    .single();
-
-  lastHoldFetchMs = now;
-
-  if (error && error.code !== "PGRST116") {
-    return inMemoryHoldHours || DEFAULT_HOLD_HOURS;
-  }
-
-  const dbHours = Number(data?.hold_hours);
+  const snap = await getBotSettingsSnapshot(forceFresh);
+  const dbHours = Number(snap?.hold_hours);
   if (!isNaN(dbHours) && dbHours > 0) {
     inMemoryHoldHours = dbHours;
     return dbHours;
   }
-
   return inMemoryHoldHours || DEFAULT_HOLD_HOURS;
 }
 
@@ -442,7 +449,11 @@ async function setHoldHours(hoursValue) {
   if (isNaN(cleanHours) || cleanHours <= 0) return false;
 
   inMemoryHoldHours = cleanHours;
-  lastHoldFetchMs = Date.now();
+  cachedSettingsRow = {
+    ...(cachedSettingsRow || { id: "default" }),
+    hold_hours: cleanHours,
+  };
+  lastSettingsFetchMs = Date.now();
 
   const { error } = await supabase.from("bot_settings").upsert(
     {
@@ -460,29 +471,12 @@ async function setHoldHours(hoursValue) {
 }
 
 async function getVerifySeconds(forceFresh = false) {
-  const now = Date.now();
-  if (!forceFresh && now - lastVerifySecFetchMs < 10000) {
-    return inMemoryVerifySeconds || DEFAULT_VERIFY_SECONDS;
-  }
-
-  const { data, error } = await supabase
-    .from("bot_settings")
-    .select("*")
-    .eq("id", "default")
-    .single();
-
-  lastVerifySecFetchMs = now;
-
-  if (error && error.code !== "PGRST116") {
-    return inMemoryVerifySeconds || DEFAULT_VERIFY_SECONDS;
-  }
-
-  const dbSec = Number(data?.verify_seconds ?? data?.hold_seconds);
+  const snap = await getBotSettingsSnapshot(forceFresh);
+  const dbSec = Number(snap?.verify_seconds ?? snap?.hold_seconds);
   if (!isNaN(dbSec) && dbSec > 0) {
     inMemoryVerifySeconds = Math.round(dbSec);
     return inMemoryVerifySeconds;
   }
-
   return inMemoryVerifySeconds || DEFAULT_VERIFY_SECONDS;
 }
 
@@ -491,7 +485,11 @@ async function setVerifySeconds(secondsValue) {
   if (isNaN(cleanSec) || cleanSec <= 0) return false;
 
   inMemoryVerifySeconds = cleanSec;
-  lastVerifySecFetchMs = Date.now();
+  cachedSettingsRow = {
+    ...(cachedSettingsRow || { id: "default" }),
+    verify_seconds: cleanSec,
+  };
+  lastSettingsFetchMs = Date.now();
 
   const { error } = await supabase.from("bot_settings").upsert(
     {
@@ -558,7 +556,6 @@ function formatAmount(num) {
   return `$${formatNumberValue(num)}`;
 }
 
-// নম্বর থেকে Country Code বের করে (যেমন: 880 = Bangladesh/BD, 86 = China)
 function detectCountryFromNumber(phoneInput, countries = []) {
   const digits = normalizePhoneDigits(phoneInput);
   if (!digits) {
@@ -628,11 +625,10 @@ function getCountryRateForReport(country, fallbackRate = 0) {
   return Number(fallbackRate) || 0;
 }
 
-// নম্বর Reject হলে ওই দেশের Capacity +1 ফেরত দেয়
 async function restoreCountryCapacityForReport(report) {
   if (!report) return null;
 
-  const countries = await getAllCountries(false);
+  const countries = await getAllCountries(false, true);
   let targetCountry = null;
 
   if (report.country_id) {
@@ -672,13 +668,13 @@ async function restoreCountryCapacityForReport(report) {
     return null;
   }
 
+  cachedCountries = null;
   return {
     ...targetCountry,
     total_capacity: restoredCap,
   };
 }
 
-// শুধু Flag ও Country Name আলাদা করে নেয় (যেমন: "🇨🇳 China")
 function parseFlagAndCountry(rawInput) {
   const trimmed = String(rawInput || "").trim();
   if (!trimmed) {
@@ -708,7 +704,6 @@ function parseFlagAndCountry(rawInput) {
   };
 }
 
-// Space দিয়ে Free, New, Spam ও Capacity নেয়
 function parseRateNewSpamCapacity(rawInput) {
   const parts = String(rawInput || "")
     .trim()
@@ -762,25 +757,35 @@ function formatCountryLine(c) {
   return `${flag} *${c.country_name}*\n   • Free: *${r}* | New: *${nr}* | Spam: *${sr}* | Capacity: *${cap}*`;
 }
 
-async function getAllCountries(onlyActive = false) {
-  let query = supabase
+async function getAllCountries(onlyActive = false, forceFresh = false) {
+  const now = Date.now();
+  if (
+    !forceFresh &&
+    cachedCountries &&
+    now - lastCountriesFetchMs < COUNTRIES_CACHE_TTL_MS
+  ) {
+    return onlyActive
+      ? cachedCountries.filter((c) => c.is_active === true)
+      : cachedCountries;
+  }
+
+  const { data, error } = await supabase
     .from("country_capacities")
     .select("*")
     .order("id", { ascending: true });
 
-  if (onlyActive) {
-    query = query.eq("is_active", true);
-  }
-
-  const { data, error } = await query;
   if (error) {
     console.error("Country Fetch Error:", error);
-    return [];
+    return cachedCountries || [];
   }
-  return data || [];
+
+  cachedCountries = data || [];
+  lastCountriesFetchMs = now;
+  return onlyActive
+    ? cachedCountries.filter((c) => c.is_active === true)
+    : cachedCountries;
 }
 
-// /capacity চাপলে সব দেশের Free, New, Spam ও Capacity দেখাবে
 async function sendCountryCapacityOverview(chatId) {
   const countries = await getAllCountries(true);
 
@@ -800,9 +805,8 @@ async function sendCountryCapacityOverview(chatId) {
   return sendInstant(chatId, textOut.trim(), getKeyboardForChat(chatId));
 }
 
-// Dashboard থেকে "🌍 Capacity" চাপলে দেশের নামের বাটন দেখাবে
 async function sendCountryButtonsList(adminChatId) {
-  const countries = await getAllCountries(false);
+  const countries = await getAllCountries(false, true);
 
   if (countries.length === 0) {
     return sendInstant(
@@ -818,15 +822,12 @@ async function sendCountryButtonsList(adminChatId) {
     );
   }
 
-  const buttons = [];
-  for (const c of countries) {
-    buttons.push([
-      {
-        text: `${c.flag || "🌍"} ${c.country_name} (${formatAmount(c.rate)} | ${formatAmount(c.new_rate)} | ${formatAmount(c.spam_rate)} | ${c.total_capacity})`,
-        callback_data: `cap_pick_${c.id}`,
-      },
-    ]);
-  }
+  const buttons = countries.map((c) => [
+    {
+      text: `${c.flag || "🌍"} ${c.country_name} (${formatAmount(c.rate)} | ${formatAmount(c.new_rate)} | ${formatAmount(c.spam_rate)} | ${c.total_capacity})`,
+      callback_data: `cap_pick_${c.id}`,
+    },
+  ]);
 
   return sendInstant(
     adminChatId,
@@ -838,30 +839,22 @@ async function sendCountryButtonsList(adminChatId) {
 }
 
 async function getUserWorkRate(forceFresh = false) {
-  const now = Date.now();
-  if (!forceFresh && cachedWorkRate !== null && now - lastRateFetchMs < 10000) {
+  const snap = await getBotSettingsSnapshot(forceFresh);
+  if (snap && snap.work_rate !== undefined && snap.work_rate !== null) {
+    cachedWorkRate = Number(snap.work_rate) || 0;
     return cachedWorkRate;
   }
-
-  const { data, error } = await supabase
-    .from("bot_settings")
-    .select("work_rate")
-    .eq("id", "default")
-    .single();
-
-  lastRateFetchMs = now;
-
-  if (error && error.code !== "PGRST116") {
-    return cachedWorkRate ?? 0;
-  }
-  cachedWorkRate = Number(data?.work_rate) || 0;
-  return cachedWorkRate;
+  return cachedWorkRate ?? 0;
 }
 
 async function setUserWorkRate(rateValue) {
   const cleanRate = Number(rateValue);
   cachedWorkRate = cleanRate;
-  lastRateFetchMs = Date.now();
+  cachedSettingsRow = {
+    ...(cachedSettingsRow || { id: "default" }),
+    work_rate: cleanRate,
+  };
+  lastSettingsFetchMs = Date.now();
 
   const { error } = await supabase.from("bot_settings").upsert(
     {
@@ -879,43 +872,23 @@ async function setUserWorkRate(rateValue) {
   return true;
 }
 
-let cachedWithdrawEnabled = null;
-let lastWithdrawFetchMs = 0;
-
 async function getWithdrawSystemEnabled(forceFresh = false) {
-  const now = Date.now();
-  if (
-    !forceFresh &&
-    cachedWithdrawEnabled !== null &&
-    now - lastWithdrawFetchMs < 10000
-  ) {
+  const snap = await getBotSettingsSnapshot(forceFresh);
+  if (typeof snap?.withdraw_enabled === "boolean") {
+    cachedWithdrawEnabled = snap.withdraw_enabled;
     return cachedWithdrawEnabled;
   }
-
-  const { data, error } = await supabase
-    .from("bot_settings")
-    .select("*")
-    .eq("id", "default")
-    .single();
-
-  lastWithdrawFetchMs = now;
-
-  if (error && error.code !== "PGRST116") {
-    return cachedWithdrawEnabled ?? true;
-  }
-
-  if (typeof data?.withdraw_enabled === "boolean") {
-    cachedWithdrawEnabled = data.withdraw_enabled;
-    return cachedWithdrawEnabled;
-  }
-
   return cachedWithdrawEnabled ?? true;
 }
 
 async function setWithdrawSystemEnabled(enabled) {
   const cleanVal = Boolean(enabled);
   cachedWithdrawEnabled = cleanVal;
-  lastWithdrawFetchMs = Date.now();
+  cachedSettingsRow = {
+    ...(cachedSettingsRow || { id: "default" }),
+    withdraw_enabled: cleanVal,
+  };
+  lastSettingsFetchMs = Date.now();
 
   const { error } = await supabase.from("bot_settings").upsert(
     {
@@ -944,8 +917,50 @@ function sendWithdrawClosedNotice(chatId) {
   );
 }
 
+function setCachedUserState(chatId, row) {
+  userStateCache.set(Number(chatId), {
+    data: row,
+    cachedAt: Date.now(),
+  });
+}
+
+async function getUserState(chatId, useCache = true) {
+  const numId = Number(chatId);
+  const cached = userStateCache.get(numId);
+  if (useCache && cached && Date.now() - cached.cachedAt < USER_CACHE_TTL_MS) {
+    return cached.data;
+  }
+
+  const { data, error } = await supabase
+    .from("name_verifications")
+    .select("*")
+    .eq("chat_id", numId)
+    .maybeSingle();
+
+  if (!error) {
+    setCachedUserState(numId, data || null);
+    return data || null;
+  }
+
+  await sleep(60);
+  const retry = await supabase
+    .from("name_verifications")
+    .select("*")
+    .eq("chat_id", numId)
+    .maybeSingle();
+
+  if (!retry.error) {
+    setCachedUserState(numId, retry.data || null);
+    return retry.data || null;
+  }
+
+  console.error("Supabase Select Error:", retry.error);
+  return cached?.data || null;
+}
+
 async function upsertUserState(chatId, data) {
-  const existing = await getUserState(chatId);
+  const numId = Number(chatId);
+  const existing = await getUserState(numId, true);
 
   let nextStep = data.step ?? existing?.step ?? "VERIFIED";
   if (existing?.step === "VERIFIED" && nextStep === "PENDING_VERIFY") {
@@ -953,11 +968,14 @@ async function upsertUserState(chatId, data) {
   }
 
   const payload = {
-    chat_id: chatId,
+    ...(existing || {}),
+    chat_id: numId,
     ...data,
     step: nextStep,
     updated_at: new Date().toISOString(),
   };
+
+  setCachedUserState(numId, payload);
 
   const { error } = await supabase
     .from("name_verifications")
@@ -978,27 +996,6 @@ async function upsertUserState(chatId, data) {
     }
     console.error("Supabase Upsert Error:", error);
   }
-}
-
-async function getUserState(chatId, retries = 2) {
-  for (let attempt = 0; attempt <= retries; attempt += 1) {
-    const { data, error } = await supabase
-      .from("name_verifications")
-      .select("*")
-      .eq("chat_id", chatId)
-      .maybeSingle();
-
-    if (!error) {
-      return data || null;
-    }
-
-    if (attempt < retries) {
-      await sleep(150);
-    } else {
-      console.error("Supabase Select Error:", error);
-    }
-  }
-  return null;
 }
 
 async function updateReportById(reportId, updates) {
@@ -1030,7 +1027,10 @@ async function updateReportById(reportId, updates) {
 
 async function getTodayAdminReportCounts() {
   const timeInfo = getDhakaTimeInfo();
-  const { data: rows, error } = await supabase.from("user_reports").select("*");
+  const { data: rows, error } = await supabase
+    .from("user_reports")
+    .select("status, report_date, report_month, created_at")
+    .eq("report_date", timeInfo.reportDate);
 
   if (error || !rows) {
     return { pending: 0, success: 0, frozen: 0 };
@@ -1041,22 +1041,14 @@ async function getTodayAdminReportCounts() {
   let frozen = 0;
 
   for (const row of rows) {
-    const { dateKey } = resolveRowDateAndMonth(row);
-    if (dateKey !== timeInfo.reportDate) continue;
-
-    if (row.status === "PENDING_26H") {
-      pending += 1;
-    } else if (row.status === "DIGIT_SUCCESS") {
-      success += 1;
-    } else if (row.status === "FROZEN") {
-      frozen += 1;
-    }
+    if (row.status === "PENDING_26H") pending += 1;
+    else if (row.status === "DIGIT_SUCCESS") success += 1;
+    else if (row.status === "FROZEN") frozen += 1;
   }
 
   return { pending, success, frozen };
 }
 
-// অটোমেটিক সাকসেস বন্ধ: ৪৮ ঘণ্টার মধ্যে/পরে অ্যাডমিন নিজে চেক করে Manual Success করবেন
 async function processMatured26hReports() {
   return;
 }
@@ -1064,36 +1056,31 @@ async function processMatured26hReports() {
 async function getPending26hInfo(chatId) {
   const { data, error } = await supabase
     .from("user_reports")
-    .select("*")
+    .select("hold_expires_at, review_expires_at, digit_verified_at, created_at")
     .eq("chat_id", chatId)
     .eq("status", "PENDING_26H");
 
-  if (error) {
+  if (error || !data) {
     return { count: 0, maxRemainingMs: 0, remainingText: "0h 0m" };
   }
 
   const currentHoldHours = await getHoldHours();
   const nowMs = Date.now();
-  let activeCount = 0;
   let maxRemainingMs = 0;
 
-  for (const row of data || []) {
+  for (const row of data) {
     const expMs = getHoldExpiryMs(row, currentHoldHours);
     const rem = Math.max(0, expMs - nowMs);
-    activeCount += 1;
-    if (rem > maxRemainingMs) {
-      maxRemainingMs = rem;
-    }
+    if (rem > maxRemainingMs) maxRemainingMs = rem;
   }
 
   return {
-    count: activeCount,
+    count: data.length,
     maxRemainingMs,
     remainingText: formatRemainingDuration(maxRemainingMs),
   };
 }
 
-// অ্যাডমিন ম্যানুয়ালি চেক করে পেন্ডিং (48h) রিপোর্টকে Final Success করে ওয়ালেটে ডলার যোগ করবে
 async function manuallyApprovePendingReport(reportId) {
   const report = await getReportById(reportId);
   if (!report) {
@@ -1112,7 +1099,7 @@ async function manuallyApprovePendingReport(reportId) {
   const [fallbackRate, countries, userState] = await Promise.all([
     getUserWorkRate(),
     getAllCountries(false),
-    getUserState(report.chat_id),
+    getUserState(report.chat_id, false),
   ]);
 
   const matchedCountry =
@@ -1125,16 +1112,6 @@ async function manuallyApprovePendingReport(reportId) {
       : getCountryRateForReport(matchedCountry, fallbackRate);
 
   const maturedTime = getDhakaTimeInfo();
-  await updateReportById(report.id, {
-    status: "DIGIT_SUCCESS",
-    country_id: matchedCountry?.id || report.country_id || null,
-    country_name: matchedCountry?.country_name || report.country_name || null,
-    rate_earned: earnedRate,
-    report_date: report.report_date || maturedTime.reportDate,
-    report_month: report.report_month || maturedTime.reportMonth,
-    created_at_dhaka: report.created_at_dhaka || maturedTime.fullDateTime,
-  });
-
   const uid = Number(report.chat_id);
   const nextSuccessCount = Number(userState?.success_count || 0) + 1;
   const nextWithdrawableCount = Number(userState?.withdrawable_count || 0) + 1;
@@ -1150,16 +1127,27 @@ async function manuallyApprovePendingReport(reportId) {
     (Number(userState?.wallet_balance || 0) + transferAmount).toFixed(4),
   );
 
-  await upsertUserState(uid, {
-    step: "VERIFIED",
-    success_count: nextSuccessCount,
-    withdrawable_count: nextWithdrawableCount,
-    wallet_balance: nextWalletBalance,
-    new_balance: nextNewBalance,
-  });
+  await Promise.all([
+    updateReportById(report.id, {
+      status: "DIGIT_SUCCESS",
+      country_id: matchedCountry?.id || report.country_id || null,
+      country_name: matchedCountry?.country_name || report.country_name || null,
+      rate_earned: earnedRate,
+      report_date: report.report_date || maturedTime.reportDate,
+      report_month: report.report_month || maturedTime.reportMonth,
+      created_at_dhaka: report.created_at_dhaka || maturedTime.fullDateTime,
+    }),
+    upsertUserState(uid, {
+      step: "VERIFIED",
+      success_count: nextSuccessCount,
+      withdrawable_count: nextWithdrawableCount,
+      wallet_balance: nextWalletBalance,
+      new_balance: nextNewBalance,
+    }),
+  ]);
 
   const remainingPending = await getPending26hInfo(uid);
-  await sendInstant(
+  sendInstant(
     uid,
     `✅ *${toStylishTitle("Wallet Dollar Added")}*\n` +
       `━━━━━━━━━━━━━━━━━━━━\n` +
@@ -1181,7 +1169,6 @@ async function manuallyApprovePendingReport(reportId) {
   };
 }
 
-// একটি ইউজারের সব (বা নির্বাচিত কয়েকটি) Pending রিপোর্ট একসাথে Final Success করে
 async function manuallyApproveUserBatch(targetUserId, limitCount = null) {
   const uid = Number(targetUserId);
   if (!uid || isNaN(uid)) {
@@ -1210,7 +1197,7 @@ async function manuallyApproveUserBatch(targetUserId, limitCount = null) {
   const [fallbackRate, countries, initialState] = await Promise.all([
     getUserWorkRate(),
     getAllCountries(false),
-    getUserState(uid),
+    getUserState(uid, false),
   ]);
 
   const maturedTime = getDhakaTimeInfo();
@@ -1221,6 +1208,7 @@ async function manuallyApproveUserBatch(targetUserId, limitCount = null) {
   let totalTransferred = 0;
   let approvedCount = 0;
   const approvedNumbers = [];
+  const reportUpdatePromises = [];
 
   for (const row of pendingRows) {
     const matchedCountry =
@@ -1249,24 +1237,29 @@ async function manuallyApproveUserBatch(targetUserId, limitCount = null) {
     approvedCount += 1;
     approvedNumbers.push(row.report_number || "N/A");
 
-    await updateReportById(row.id, {
-      status: "DIGIT_SUCCESS",
-      country_id: matchedCountry?.id || row.country_id || null,
-      country_name: matchedCountry?.country_name || row.country_name || null,
-      rate_earned: earnedRate,
-      report_date: row.report_date || maturedTime.reportDate,
-      report_month: row.report_month || maturedTime.reportMonth,
-      created_at_dhaka: row.created_at_dhaka || maturedTime.fullDateTime,
-    });
+    reportUpdatePromises.push(
+      updateReportById(row.id, {
+        status: "DIGIT_SUCCESS",
+        country_id: matchedCountry?.id || row.country_id || null,
+        country_name: matchedCountry?.country_name || row.country_name || null,
+        rate_earned: earnedRate,
+        report_date: row.report_date || maturedTime.reportDate,
+        report_month: row.report_month || maturedTime.reportMonth,
+        created_at_dhaka: row.created_at_dhaka || maturedTime.fullDateTime,
+      }),
+    );
   }
 
-  await upsertUserState(uid, {
-    step: "VERIFIED",
-    success_count: runningSuccessCount,
-    withdrawable_count: runningWithdrawableCount,
-    wallet_balance: runningWalletBalance,
-    new_balance: runningNewBalance,
-  });
+  await Promise.all([
+    ...reportUpdatePromises,
+    upsertUserState(uid, {
+      step: "VERIFIED",
+      success_count: runningSuccessCount,
+      withdrawable_count: runningWithdrawableCount,
+      wallet_balance: runningWalletBalance,
+      new_balance: runningNewBalance,
+    }),
+  ]);
 
   const remainingPending = await getPending26hInfo(uid);
   const previewNums = approvedNumbers
@@ -1276,7 +1269,7 @@ async function manuallyApproveUserBatch(targetUserId, limitCount = null) {
   const moreSuffix =
     approvedNumbers.length > 8 ? ` +${approvedNumbers.length - 8} more` : "";
 
-  await sendInstant(
+  sendInstant(
     uid,
     `✅ *${toStylishTitle("Batch Wallet Dollar Added")}*\n` +
       `━━━━━━━━━━━━━━━━━━━━\n` +
@@ -1331,9 +1324,10 @@ async function manuallyApproveAllRemainingPending() {
   let totalApproved = 0;
   let totalWalletAdded = 0;
   const userSummaries = [];
+  const allReportUpdates = [];
 
   for (const [uid, rows] of byUser.entries()) {
-    const initialState = await getUserState(uid);
+    const initialState = await getUserState(uid, false);
     let runningNewBalance = Number(initialState?.new_balance || 0);
     let runningWalletBalance = Number(initialState?.wallet_balance || 0);
     let runningSuccessCount = Number(initialState?.success_count || 0);
@@ -1375,24 +1369,29 @@ async function manuallyApproveAllRemainingPending() {
         amount: transferAmount,
       });
 
-      await updateReportById(row.id, {
-        status: "DIGIT_SUCCESS",
-        country_id: matchedCountry?.id || row.country_id || null,
-        country_name: matchedCountry?.country_name || row.country_name || null,
-        rate_earned: earnedRate,
-        report_date: row.report_date || maturedTime.reportDate,
-        report_month: row.report_month || maturedTime.reportMonth,
-        created_at_dhaka: row.created_at_dhaka || maturedTime.fullDateTime,
-      });
+      allReportUpdates.push(
+        updateReportById(row.id, {
+          status: "DIGIT_SUCCESS",
+          country_id: matchedCountry?.id || row.country_id || null,
+          country_name:
+            matchedCountry?.country_name || row.country_name || null,
+          rate_earned: earnedRate,
+          report_date: row.report_date || maturedTime.reportDate,
+          report_month: row.report_month || maturedTime.reportMonth,
+          created_at_dhaka: row.created_at_dhaka || maturedTime.fullDateTime,
+        }),
+      );
     }
 
-    await upsertUserState(uid, {
-      step: "VERIFIED",
-      success_count: runningSuccessCount,
-      withdrawable_count: runningWithdrawableCount,
-      wallet_balance: runningWalletBalance,
-      new_balance: runningNewBalance,
-    });
+    allReportUpdates.push(
+      upsertUserState(uid, {
+        step: "VERIFIED",
+        success_count: runningSuccessCount,
+        withdrawable_count: runningWithdrawableCount,
+        wallet_balance: runningWalletBalance,
+        new_balance: runningNewBalance,
+      }),
+    );
 
     const userName =
       initialState?.full_name || rows[0]?.full_name || `User ${uid}`;
@@ -1409,7 +1408,7 @@ async function manuallyApproveAllRemainingPending() {
           ? `\n  _...এবং আরও ${approvedList.length - 20}টি নম্বর_`
           : "";
 
-      await sendInstant(
+      sendInstant(
         uid,
         `🔔 *${toStylishTitle("Report Approved & Wallet Credited")}*\n` +
           `━━━━━━━━━━━━━━━━━━━━\n` +
@@ -1433,6 +1432,8 @@ async function manuallyApproveAllRemainingPending() {
     });
   }
 
+  await Promise.all(allReportUpdates);
+
   return {
     ok: true,
     totalApproved,
@@ -1442,17 +1443,14 @@ async function manuallyApproveAllRemainingPending() {
   };
 }
 
-// ইউজারের প্রকৃত Wallet Balance ও Withdrawable Count হিসাব করে (country rate অনুযায়ী)
 async function getUserWalletSummary(chatId, currentUserState = null) {
-  await processMatured26hReports(chatId, true);
-
   const [state, fallbackRate, countries, unlinkedRes] = await Promise.all([
     currentUserState || getUserState(chatId),
     getUserWorkRate(),
     getAllCountries(false),
     supabase
       .from("user_reports")
-      .select("*")
+      .select("id, rate_earned, country_id, report_number, report_date")
       .eq("chat_id", chatId)
       .eq("status", "DIGIT_SUCCESS")
       .is("withdrawal_id", null),
@@ -1528,7 +1526,7 @@ async function createUserReport(
   let { data, error } = await supabase
     .from("user_reports")
     .insert([payload])
-    .select()
+    .select("id")
     .single();
 
   if (error && error.code === "PGRST204") {
@@ -1538,7 +1536,7 @@ async function createUserReport(
     const retry = await supabase
       .from("user_reports")
       .insert([payload])
-      .select()
+      .select("id")
       .single();
     data = retry.data;
     error = retry.error;
@@ -1551,7 +1549,7 @@ async function createUserReport(
   return data;
 }
 
-// সরাসরি মেসেজে নম্বর পাঠালে Bot Maintenance + Rejected Number Check + Duplicate Check + Country + Capacity চেক করে রিপোর্ট গ্রহণ করে
+// Fast direct number submission with targeted DB lookup instead of full table scan
 async function handleDirectReportSubmission(
   chatId,
   cleanNumber,
@@ -1565,12 +1563,18 @@ async function handleDirectReportSubmission(
 
   const inputDigits = normalizePhoneDigits(cleanNumber);
 
-  const { data: allExistingReports, error: dupErr } = await supabase
-    .from("user_reports")
-    .select("id, report_number, status");
+  const [dupRes, countries, fallbackRate] = await Promise.all([
+    supabase
+      .from("user_reports")
+      .select("id, report_number, status")
+      .ilike("report_number", `%${inputDigits.slice(-6)}%`)
+      .limit(20),
+    getAllCountries(true),
+    getUserWorkRate(),
+  ]);
 
-  if (dupErr) {
-    console.error("Duplicate Number Check Error:", dupErr);
+  if (dupRes.error) {
+    console.error("Duplicate Number Check Error:", dupRes.error);
     return sendInstant(
       chatId,
       "❌ নম্বরটি যাচাই করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।",
@@ -1578,7 +1582,7 @@ async function handleDirectReportSubmission(
     );
   }
 
-  const matchingRows = (allExistingReports || []).filter((r) => {
+  const matchingRows = (dupRes.data || []).filter((r) => {
     const existingDigits = normalizePhoneDigits(r.report_number || "");
     return (
       (inputDigits && existingDigits && existingDigits === inputDigits) ||
@@ -1586,7 +1590,6 @@ async function handleDirectReportSubmission(
     );
   });
 
-  // একবার Reject খাওয়া নম্বর ২য় বার দেওয়া যাবে না
   const wasRejectedBefore = matchingRows.some(
     (r) =>
       r.status === "NUMBER_REJECTED" ||
@@ -1615,11 +1618,6 @@ async function handleDirectReportSubmission(
       kb,
     );
   }
-
-  const [countries, fallbackRate] = await Promise.all([
-    getAllCountries(true),
-    getUserWorkRate(),
-  ]);
 
   const detected = detectCountryFromNumber(cleanNumber, countries);
   const matchedCountry = detected.country;
@@ -1650,32 +1648,30 @@ async function handleDirectReportSubmission(
   }
 
   const nextCap = Math.max(0, currentCap - 1);
-  const { error: capErr } = await supabase
-    .from("country_capacities")
-    .update({
-      total_capacity: nextCap,
-      updated_at: new Date().toISOString(),
-    })
-    .eq("id", matchedCountry.id);
-
-  if (capErr) {
-    console.error("Capacity Deduct Error:", capErr);
-    return sendInstant(
-      chatId,
-      "❌ Capacity আপডেট করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।",
-      kb,
+  if (cachedCountries) {
+    cachedCountries = cachedCountries.map((c) =>
+      Number(c.id) === Number(matchedCountry.id)
+        ? { ...c, total_capacity: nextCap }
+        : c,
     );
+    lastCountriesFetchMs = Date.now();
   }
 
   const assignedRate = getCountryRateForReport(matchedCountry, fallbackRate);
-  const savedReport = await createUserReport(
-    chatId,
-    reporterName,
-    cleanNumber,
-    {
+
+  const [, savedReport] = await Promise.all([
+    supabase
+      .from("country_capacities")
+      .update({
+        total_capacity: nextCap,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", matchedCountry.id),
+    createUserReport(chatId, reporterName, cleanNumber, {
       country: { ...matchedCountry, rate: assignedRate },
-    },
-  );
+    }),
+  ]);
+
   const reportId = savedReport?.id || 0;
 
   await Promise.all([
@@ -1694,35 +1690,34 @@ async function handleDirectReportSubmission(
         `_OTP আসলে আপনাকে জানানো হবে, তখন OTP পাঠাবেন।_`,
       kb,
     ),
-  ]);
-
-  await bot.sendMessage(
-    ADMIN_ID,
-    `📥 *${toStylishTitle("New Number Received")}*\n` +
-      `━━━━━━━━━━━━━━━━━━━━\n` +
-      `👤 *Name:* *${reporterName}*\n` +
-      `🆔 *TG ID:* \`${chatId}\`\n` +
-      `🌍 *Country:* ${matchedCountry.flag || "🌍"} *${matchedCountry.country_name}*\n` +
-      `💵 *Rate:* *${formatAmount(assignedRate)}* · 📦 *Left Cap:* *${nextCap}*` +
-      `${highlightNumberBlock(cleanNumber)}`,
-    {
-      parse_mode: "Markdown",
-      reply_markup: {
-        inline_keyboard: [
-          [
-            {
-              text: "🔢 Send Digit",
-              callback_data: `senddigit_${reportId}_${chatId}`,
-            },
-            {
-              text: "❌ Reject",
-              callback_data: `rejectnum_${reportId}_${chatId}`,
-            },
+    bot.sendMessage(
+      ADMIN_ID,
+      `📥 *${toStylishTitle("New Number Received")}*\n` +
+        `━━━━━━━━━━━━━━━━━━━━\n` +
+        `👤 *Name:* *${reporterName}*\n` +
+        `🆔 *TG ID:* \`${chatId}\`\n` +
+        `🌍 *Country:* ${matchedCountry.flag || "🌍"} *${matchedCountry.country_name}*\n` +
+        `💵 *Rate:* *${formatAmount(assignedRate)}* · 📦 *Left Cap:* *${nextCap}*` +
+        `${highlightNumberBlock(cleanNumber)}`,
+      {
+        parse_mode: "Markdown",
+        reply_markup: {
+          inline_keyboard: [
+            [
+              {
+                text: "🔢 Send Digit",
+                callback_data: `senddigit_${reportId}_${chatId}`,
+              },
+              {
+                text: "❌ Reject",
+                callback_data: `rejectnum_${reportId}_${chatId}`,
+              },
+            ],
           ],
-        ],
+        },
       },
-    },
-  );
+    ),
+  ]);
 }
 
 async function getReportById(reportId) {
@@ -1747,7 +1742,6 @@ async function getWithdrawalById(withdrawalId) {
   return data;
 }
 
-// ইউজারের নিজের Pending, Success ও Rejected সব Withdraw History দেখায়
 async function sendUserWithdrawHistory(chatId) {
   const { data: rows, error } = await supabase
     .from("withdrawals")
@@ -1816,9 +1810,10 @@ async function sendUserWithdrawHistory(chatId) {
 async function sendPendingNumbersList(adminChatId, searchQuery = null) {
   const pendingRes = await supabase
     .from("user_reports")
-    .select("*")
+    .select("id, chat_id, full_name, report_number, digit_code")
     .eq("status", "PENDING_26H")
-    .order("id", { ascending: false });
+    .order("id", { ascending: false })
+    .limit(200);
 
   if (pendingRes.error) {
     return sendInstant(
@@ -1953,13 +1948,8 @@ async function sendPendingNumbersList(adminChatId, searchQuery = null) {
     return await sendInstant(adminChatId, outText.trim(), {
       reply_markup: replyMarkupObj,
     });
-  } catch (err) {
-    console.error(
-      "sendPendingNumbersList Markdown Error:",
-      err?.message || err,
-    );
-    const plainFallback = outText.replace(/[*_`]/g, "").trim();
-    return bot.sendMessage(adminChatId, plainFallback, {
+  } catch (_) {
+    return bot.sendMessage(adminChatId, outText.replace(/[*_`]/g, "").trim(), {
       reply_markup: replyMarkupObj,
     });
   }
@@ -2105,39 +2095,44 @@ async function executeBroadcastPayload(adminChatId, msg) {
   let deliveredCount = 0;
   let failedCount = 0;
 
-  for (let i = 0; i < uniqueChatIds.length; i += 1) {
-    const uid = uniqueChatIds[i];
-    try {
-      if (isForwarded) {
-        await bot.forwardMessage(uid, adminChatId, msg.message_id);
-      } else if (hasPhoto) {
-        await bot.sendPhoto(uid, bestPhotoFileId, {
-          caption: formattedPhotoCaption,
-          parse_mode: "Markdown",
-          ...getKeyboardForChat(uid),
-        });
-      } else {
-        await bot.sendMessage(uid, formattedTextCard, {
-          parse_mode: "Markdown",
-          ...getKeyboardForChat(uid),
-        });
-      }
-      deliveredCount += 1;
-    } catch (_) {
-      if (isForwarded) {
+  const CONCURRENCY = 12;
+  for (let i = 0; i < uniqueChatIds.length; i += CONCURRENCY) {
+    const chunk = uniqueChatIds.slice(i, i + CONCURRENCY);
+    const chunkResults = await Promise.all(
+      chunk.map(async (uid) => {
         try {
-          await bot.copyMessage(uid, adminChatId, msg.message_id);
-          deliveredCount += 1;
-        } catch (__) {
-          failedCount += 1;
+          if (isForwarded) {
+            await bot.forwardMessage(uid, adminChatId, msg.message_id);
+          } else if (hasPhoto) {
+            await bot.sendPhoto(uid, bestPhotoFileId, {
+              caption: formattedPhotoCaption,
+              parse_mode: "Markdown",
+              ...getKeyboardForChat(uid),
+            });
+          } else {
+            await bot.sendMessage(uid, formattedTextCard, {
+              parse_mode: "Markdown",
+              ...getKeyboardForChat(uid),
+            });
+          }
+          return true;
+        } catch (_) {
+          if (isForwarded) {
+            try {
+              await bot.copyMessage(uid, adminChatId, msg.message_id);
+              return true;
+            } catch (__) {
+              return false;
+            }
+          }
+          return false;
         }
-      } else {
-        failedCount += 1;
-      }
-    }
+      }),
+    );
 
-    if ((i + 1) % 30 === 0) {
-      await sleep(25);
+    for (const ok of chunkResults) {
+      if (ok) deliveredCount += 1;
+      else failedCount += 1;
     }
   }
 
@@ -2448,9 +2443,10 @@ async function sendAllUserReportMenu(adminChatId) {
 async function sendAllVerifiedUsersList(adminChatId) {
   const { data: rows, error } = await supabase
     .from("name_verifications")
-    .select("*")
+    .select("chat_id, full_name, success_count")
     .eq("step", "VERIFIED")
-    .order("updated_at", { ascending: false });
+    .order("updated_at", { ascending: false })
+    .limit(100);
 
   if (error) {
     return sendInstant(
@@ -2515,7 +2511,7 @@ async function sendUserInfoCard(
     reportsRes,
     withdrawsRes,
   ] = await Promise.all([
-    getUserState(parsedId),
+    getUserState(parsedId, false),
     getHoldHours(),
     getPending26hInfo(parsedId),
     getUserWalletSummary(parsedId),
@@ -2525,14 +2521,6 @@ async function sendUserInfoCard(
       .select("id, username, amount, status")
       .eq("chat_id", parsedId),
   ]);
-
-  let liveUsername = "";
-  try {
-    const tgChat = await bot.getChat(parsedId);
-    if (tgChat?.username) {
-      liveUsername = `@${tgChat.username}`;
-    }
-  } catch (_) {}
 
   const availCount = walletSummary.availCount;
   const balance = walletSummary.walletBalance;
@@ -2561,8 +2549,7 @@ async function sendUserInfoCard(
       : userState?.step || "UNKNOWN";
   const userName = userState?.full_name || "Unknown / Not Registered";
   const rawUsername = String(
-    liveUsername ||
-      userState?.username ||
+    userState?.username ||
       userWithdraws.find((w) => w.username && w.username !== "Not set")
         ?.username ||
       "",
@@ -2615,7 +2602,6 @@ async function sendUserInfoCard(
   return sendInstant(adminChatId, infoText, actionButtons);
 }
 
-// কোন ইউজার আপনার কাছে কত ডলার পাবে তার বিস্তারিত লিস্ট দেখায়
 async function sendUserBalancesBreakdown(adminChatId) {
   const [usersRes, reportsRes, withdrawsRes, countries, fallbackRate] =
     await Promise.all([
@@ -2818,7 +2804,6 @@ async function sendUserBalancesBreakdown(adminChatId) {
   }
 }
 
-// বর্তমানে ইউজাররা মোট কত ডলার পাবে (Withdraw করলে বা Success হলে সাথে সাথে কমে যাবে; সবার শেষ হলে 0 হবে)
 async function getAdminBalanceAccountingSummary(
   fallbackRate = 0,
   countries = [],
@@ -3146,23 +3131,21 @@ async function sendWithdrawRequestsList(chatId, filterStatus = "PENDING") {
     );
   }
 
-  for (const w of rows) {
-    const card = formatSingleWithdrawCard(w);
-    try {
-      await sendInstant(chatId, card.text, {
-        reply_markup: card.replyMarkup,
-      });
-    } catch (sendErr) {
-      console.error(
-        "Withdraw Card Markdown Error:",
-        sendErr?.message || sendErr,
-      );
-      const plainText = card.text.replace(/[*_`]/g, "");
-      await bot.sendMessage(chatId, plainText, {
-        reply_markup: card.replyMarkup,
-      });
-    }
-  }
+  await Promise.all(
+    rows.map(async (w) => {
+      const card = formatSingleWithdrawCard(w);
+      try {
+        await sendInstant(chatId, card.text, {
+          reply_markup: card.replyMarkup,
+        });
+      } catch (_) {
+        const plainText = card.text.replace(/[*_`]/g, "");
+        await bot.sendMessage(chatId, plainText, {
+          reply_markup: card.replyMarkup,
+        });
+      }
+    }),
+  );
 }
 
 async function updateSingleWithdrawCardMessage(
@@ -3205,7 +3188,7 @@ async function promptUserInfoLookup(chatId) {
   );
 }
 
-// /capacity command (শুধুমাত্র Private Chat)
+// /capacity command
 bot.onText(/^\/capacity(?:@[\w_]+)?(?:\s|$)/i, async (msg) => {
   if (!isPrivateChat(msg)) return;
   if (Number(msg.chat.id) !== Number(ADMIN_ID)) {
@@ -3217,7 +3200,6 @@ bot.onText(/^\/capacity(?:@[\w_]+)?(?:\s|$)/i, async (msg) => {
   return sendCountryCapacityOverview(msg.chat.id);
 });
 
-// Admin Bot On/Off Commands (শুধুমাত্র Private Chat)
 bot.onText(/^\/botoff(?:@[\w_]+)?$/i, async (msg) => {
   if (!isPrivateChat(msg)) return;
   if (Number(msg.chat.id) !== Number(ADMIN_ID)) return;
@@ -3240,7 +3222,6 @@ bot.onText(/^\/boton(?:@[\w_]+)?$/i, async (msg) => {
   );
 });
 
-// Commands (শুধুমাত্র Private Chat)
 bot.onText(/\/broadcast(?:\s+([\s\S]+))?/, async (msg, match) => {
   if (!isPrivateChat(msg)) return;
   const chatId = msg.chat.id;
@@ -3256,7 +3237,6 @@ bot.onText(/\/(admin|panel)/, async (msg) => {
   return sendAdminDashboardMenu(msg.chat.id);
 });
 
-// /start (শুধুমাত্র Private Chat)
 bot.onText(/\/start/, async (msg) => {
   if (!isPrivateChat(msg)) return;
   const chatId = msg.chat.id;
@@ -3272,6 +3252,7 @@ bot.onText(/\/start/, async (msg) => {
         getVerifySeconds(),
         getTodayAdminReportCounts(),
       ]);
+
     await upsertUserState(chatId, {
       full_name: existingUser?.full_name || tgName,
       username: msg.from?.username
@@ -3282,6 +3263,7 @@ bot.onText(/\/start/, async (msg) => {
       withdrawable_count: existingUser?.withdrawable_count || 0,
       wallet_balance: Number(existingUser?.wallet_balance) || 0,
     });
+
     return sendInstant(
       chatId,
       `👑 *${toStylishTitle("Welcome Admin")}*, *${escapeMarkdownText(existingUser?.full_name || tgName)}*\n` +
@@ -3392,9 +3374,7 @@ bot.on("callback_query", async (query) => {
       show_alert: false,
     });
 
-    try {
-      await bot.deleteMessage(clickerChatId, query.message.message_id);
-    } catch (_) {}
+    bot.deleteMessage(clickerChatId, query.message.message_id).catch(() => {});
 
     if (!wasAlreadyVerified && Number(clickerId) !== Number(ADMIN_ID)) {
       const timeInfo = getDhakaTimeInfo();
@@ -3469,7 +3449,6 @@ bot.on("callback_query", async (query) => {
     });
   }
 
-  // Country & Capacity Callbacks
   if (data === "cap_manage_list") {
     if (Number(clickerId) !== Number(ADMIN_ID))
       return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
@@ -3491,11 +3470,8 @@ bot.on("callback_query", async (query) => {
     if (Number(clickerId) !== Number(ADMIN_ID))
       return bot.answerCallbackQuery(query.id, { text: "শুধুমাত্র অ্যাডমিন" });
     const countryId = Number(data.split("_")[2]);
-    const { data: c } = await supabase
-      .from("country_capacities")
-      .select("*")
-      .eq("id", countryId)
-      .maybeSingle();
+    const countries = await getAllCountries(false);
+    const c = countries.find((item) => Number(item.id) === countryId);
 
     if (!c) {
       return bot.answerCallbackQuery(query.id, { text: "দেশ পাওয়া যায়নি" });
@@ -3695,8 +3671,11 @@ bot.on("callback_query", async (query) => {
       getHoldHours(),
       supabase
         .from("user_reports")
-        .select("*")
-        .order("id", { ascending: false }),
+        .select(
+          "chat_id, full_name, status, report_date, report_month, created_at",
+        )
+        .order("id", { ascending: false })
+        .limit(1000),
       supabase.from("name_verifications").select("chat_id, full_name"),
     ]);
 
@@ -3832,10 +3811,7 @@ bot.on("callback_query", async (query) => {
     const numVal = report.report_number || "N/A";
     const digVal = report.digit_code || "-";
 
-    await updateReportById(reportId, {
-      status: "FROZEN",
-    });
-
+    await updateReportById(reportId, { status: "FROZEN" });
     const pending26hInfo = await getPending26hInfo(targetUserId);
 
     bot
@@ -3920,27 +3896,25 @@ bot.on("callback_query", async (query) => {
         active_report_id: reportId,
         active_report_number: reportNumber,
       }),
+      bot.sendMessage(
+        targetUserId,
+        `🔐 *${toStylishTitle("Digit Verification Required")}*\n━━━━━━━━━━━━━━━━━━━━\n📱 *Number:* \`${reportNumber}\`\n\n_অনুগ্রহ করে এই মেসেজে Reply করে আপনার নির্ধারিত ডিজিট বা OTP পাঠান।_`,
+        { parse_mode: "Markdown", ...digitForceReply },
+      ),
+      bot.editMessageText(
+        `📤 *${toStylishTitle("Digit Requested")}*\n` +
+          `━━━━━━━━━━━━━━━━━━━━\n` +
+          `🆔 *Report ID:* \`${reportId}\`\n` +
+          `👤 *Name:* *${escapeMarkdownText(targetTgName)}*\n` +
+          `🆔 *TG ID:* \`${targetUserId}\`` +
+          `${highlightNumberBlock(reportNumber)}`,
+        {
+          chat_id: ADMIN_ID,
+          message_id: query.message.message_id,
+          parse_mode: "Markdown",
+        },
+      ),
     ]);
-
-    bot.sendMessage(
-      targetUserId,
-      `🔐 *${toStylishTitle("Digit Verification Required")}*\n━━━━━━━━━━━━━━━━━━━━\n📱 *Number:* \`${reportNumber}\`\n\n_অনুগ্রহ করে এই মেসেজে Reply করে আপনার নির্ধারিত ডিজিট বা OTP পাঠান।_`,
-      { parse_mode: "Markdown", ...digitForceReply },
-    );
-
-    bot.editMessageText(
-      `📤 *${toStylishTitle("Digit Requested")}*\n` +
-        `━━━━━━━━━━━━━━━━━━━━\n` +
-        `🆔 *Report ID:* \`${reportId}\`\n` +
-        `👤 *Name:* *${escapeMarkdownText(targetTgName)}*\n` +
-        `🆔 *TG ID:* \`${targetUserId}\`` +
-        `${highlightNumberBlock(reportNumber)}`,
-      {
-        chat_id: ADMIN_ID,
-        message_id: query.message.message_id,
-        parse_mode: "Markdown",
-      },
-    );
 
     bot.answerCallbackQuery(query.id);
   } else if (data.startsWith("rejectnum_")) {
@@ -3977,30 +3951,31 @@ bot.on("callback_query", async (query) => {
       ? `📦 *Capacity Restored:* ${restoredCountry.flag || "🌍"} *${restoredCountry.country_name}* (+1 → *${restoredCountry.total_capacity}*)\n`
       : "";
 
-    bot
-      .sendMessage(
-        effectiveUserId,
-        `❌ *${toStylishTitle("Number Not Accepted")}*\n` +
+    await Promise.all([
+      bot
+        .sendMessage(
+          effectiveUserId,
+          `❌ *${toStylishTitle("Number Not Accepted")}*\n` +
+            `━━━━━━━━━━━━━━━━━━━━\n` +
+            `আপনার জমা দেওয়া নম্বর (\`${reportNumber}\`) গ্রহণ করা যায়নি এবং এই নম্বরটি আর দ্বিতীয়বার দেওয়া যাবে না।`,
+          { parse_mode: "Markdown", ...getKeyboardForChat(effectiveUserId) },
+        )
+        .catch(() => {}),
+      bot.editMessageText(
+        `🚫 *${toStylishTitle("Number Rejected")}*\n` +
           `━━━━━━━━━━━━━━━━━━━━\n` +
-          `আপনার জমা দেওয়া নম্বর (\`${reportNumber}\`) গ্রহণ করা যায়নি এবং এই নম্বরটি আর দ্বিতীয়বার দেওয়া যাবে না।`,
-        { parse_mode: "Markdown", ...getKeyboardForChat(effectiveUserId) },
-      )
-      .catch(() => {});
-
-    bot.editMessageText(
-      `🚫 *${toStylishTitle("Number Rejected")}*\n` +
-        `━━━━━━━━━━━━━━━━━━━━\n` +
-        `🆔 *Report ID:* \`${reportId}\`\n` +
-        `👤 *Name:* *${escapeMarkdownText(targetTgName)}*\n` +
-        `🆔 *TG ID:* \`${effectiveUserId}\`\n` +
-        `${restoredLine}` +
-        `${highlightNumberBlock(reportNumber)}`,
-      {
-        chat_id: ADMIN_ID,
-        message_id: query.message.message_id,
-        parse_mode: "Markdown",
-      },
-    );
+          `🆔 *Report ID:* \`${reportId}\`\n` +
+          `👤 *Name:* *${escapeMarkdownText(targetTgName)}*\n` +
+          `🆔 *TG ID:* \`${effectiveUserId}\`\n` +
+          `${restoredLine}` +
+          `${highlightNumberBlock(reportNumber)}`,
+        {
+          chat_id: ADMIN_ID,
+          message_id: query.message.message_id,
+          parse_mode: "Markdown",
+        },
+      ),
+    ]);
 
     bot.answerCallbackQuery(query.id, {
       text: restoredCountry
@@ -4109,7 +4084,7 @@ bot.on("callback_query", async (query) => {
         earnedRate > 0 ? earnedRate : Number(matchedCountry?.new_rate) || 0;
 
       setTimeout(async () => {
-        const freshState = await getUserState(targetUserId);
+        const freshState = await getUserState(targetUserId, false);
         const prevNewBalance = Number(freshState?.new_balance || 0);
         const updatedNewBalance = Number(
           (prevNewBalance + displayPrice).toFixed(4),
@@ -4119,45 +4094,46 @@ bot.on("callback_query", async (query) => {
           new_balance: updatedNewBalance,
         });
 
-        await bot
-          .editMessageReplyMarkup(
-            {
-              inline_keyboard: [
-                [
-                  {
-                    text: "✅ Account Verification Successful",
-                    callback_data: "ver_done_noop",
-                  },
+        await Promise.all([
+          bot
+            .editMessageReplyMarkup(
+              {
+                inline_keyboard: [
+                  [
+                    {
+                      text: "✅ Account Verification Successful",
+                      callback_data: "ver_done_noop",
+                    },
+                  ],
                 ],
-              ],
-            },
-            {
-              chat_id: targetUserId,
-              message_id: sentUserMsg.message_id,
-            },
-          )
-          .catch(() => {});
-
-        await bot
-          .sendMessage(
-            targetUserId,
-            `╭────────────────────╮\n` +
-              `  ✅ *${toStylishTitle("Verified Successfully")}*\n` +
-              `╰────────────────────╯\n` +
-              `📱 *Number:* \`${numberVal}\`\n` +
-              `━━━━━━━━━━━━━━━━━━━━\n` +
-              `📊 *Status:* *New Register*\n` +
-              `💰 *Price:* *${formatAmount(displayPrice)}*\n` +
-              `💳 *New Balance:* *${formatAmount(updatedNewBalance)}*\n` +
-              `━━━━━━━━━━━━━━━━━━━━\n` +
-              `_৪৮ ঘণ্টা রিপোর্ট চেকের পর চূড়ান্ত ব্যালেন্স ওয়ালেটে যুক্ত হবে।_`,
-            {
-              parse_mode: "Markdown",
-              reply_to_message_id: sentUserMsg.message_id,
-              ...getKeyboardForChat(targetUserId),
-            },
-          )
-          .catch(() => {});
+              },
+              {
+                chat_id: targetUserId,
+                message_id: sentUserMsg.message_id,
+              },
+            )
+            .catch(() => {}),
+          bot
+            .sendMessage(
+              targetUserId,
+              `╭────────────────────╮\n` +
+                `  ✅ *${toStylishTitle("Verified Successfully")}*\n` +
+                `╰────────────────────╯\n` +
+                `📱 *Number:* \`${numberVal}\`\n` +
+                `━━━━━━━━━━━━━━━━━━━━\n` +
+                `📊 *Status:* *New Register*\n` +
+                `💰 *Price:* *${formatAmount(displayPrice)}*\n` +
+                `💳 *New Balance:* *${formatAmount(updatedNewBalance)}*\n` +
+                `━━━━━━━━━━━━━━━━━━━━\n` +
+                `_৪৮ ঘণ্টা রিপোর্ট চেকের পর চূড়ান্ত ব্যালেন্স ওয়ালেটে যুক্ত হবে।_`,
+              {
+                parse_mode: "Markdown",
+                reply_to_message_id: sentUserMsg.message_id,
+                ...getKeyboardForChat(targetUserId),
+              },
+            )
+            .catch(() => {}),
+        ]);
       }, verifySeconds * 1000);
     }
 
@@ -4205,29 +4181,27 @@ bot.on("callback_query", async (query) => {
         active_report_id: reportId,
         active_report_number: numberVal,
       }),
+      bot.sendMessage(
+        targetUserId,
+        `❌ *${toStylishTitle("Digit Rejected")}*\n━━━━━━━━━━━━━━━━━━━━\n📱 *Number:* \`${numberVal}\`\n🔢 *Submitted Digit:* \`${digitVal}\`\n🕒 *Time:* _${createTimeStr}_\n\n_অনুগ্রহ করে এই মেসেজে Reply করে উক্ত নম্বরের জন্য সঠিক ডিজিট বা OTP পুনরায় পাঠান।_`,
+        { parse_mode: "Markdown", ...digitForceReply },
+      ),
+      bot.editMessageText(
+        `🚫 *${toStylishTitle("Digit Rejected")}*\n` +
+          `━━━━━━━━━━━━━━━━━━━━\n` +
+          `🆔 *Report ID:* \`${reportId}\`\n` +
+          `👤 *Name:* *${escapeMarkdownText(targetTgName)}*\n` +
+          `🆔 *TG ID:* \`${targetUserId}\`` +
+          `${highlightNumberBlock(numberVal)}` +
+          `🔢 *Rejected Digit:* \`${digitVal}\`\n` +
+          `🕒 *Time:* _${createTimeStr}_`,
+        {
+          chat_id: ADMIN_ID,
+          message_id: query.message.message_id,
+          parse_mode: "Markdown",
+        },
+      ),
     ]);
-
-    bot.sendMessage(
-      targetUserId,
-      `❌ *${toStylishTitle("Digit Rejected")}*\n━━━━━━━━━━━━━━━━━━━━\n📱 *Number:* \`${numberVal}\`\n🔢 *Submitted Digit:* \`${digitVal}\`\n🕒 *Time:* _${createTimeStr}_\n\n_অনুগ্রহ করে এই মেসেজে Reply করে উক্ত নম্বরের জন্য সঠিক ডিজিট বা OTP পুনরায় পাঠান।_`,
-      { parse_mode: "Markdown", ...digitForceReply },
-    );
-
-    bot.editMessageText(
-      `🚫 *${toStylishTitle("Digit Rejected")}*\n` +
-        `━━━━━━━━━━━━━━━━━━━━\n` +
-        `🆔 *Report ID:* \`${reportId}\`\n` +
-        `👤 *Name:* *${escapeMarkdownText(targetTgName)}*\n` +
-        `🆔 *TG ID:* \`${targetUserId}\`` +
-        `${highlightNumberBlock(numberVal)}` +
-        `🔢 *Rejected Digit:* \`${digitVal}\`\n` +
-        `🕒 *Time:* _${createTimeStr}_`,
-      {
-        chat_id: ADMIN_ID,
-        message_id: query.message.message_id,
-        parse_mode: "Markdown",
-      },
-    );
 
     bot.answerCallbackQuery(query.id);
   } else if (data === "rep_all_pending") {
@@ -4249,7 +4223,8 @@ bot.on("callback_query", async (query) => {
         .from("user_reports")
         .select("*")
         .eq("chat_id", clickerChatId)
-        .order("id", { ascending: false }),
+        .order("id", { ascending: false })
+        .limit(300),
       supabase
         .from("withdrawals")
         .select("id, status")
@@ -4397,7 +4372,7 @@ bot.on("callback_query", async (query) => {
       return bot.answerCallbackQuery(query.id);
 
     const timeInfo = getDhakaTimeInfo();
-    const userState = await getUserState(wdRecord.chat_id);
+    const userState = await getUserState(wdRecord.chat_id, false);
     const remainingWallet = Math.max(
       0,
       Number(
@@ -4419,21 +4394,19 @@ bot.on("callback_query", async (query) => {
         wallet_balance: remainingWallet,
         last_payment_status: "Withdraw Completed",
       }),
+      bot
+        .sendMessage(
+          wdRecord.chat_id,
+          `🎉 *${toStylishTitle("Withdraw Success")}*\n━━━━━━━━━━━━━━━━━━━━\n🟡 *Method:* *${escapeMarkdownText(wdRecord.payment_method || "Binance")}*\n🆔 *Binance User:* \`${escapeMarkdownText(wdRecord.binance_id)}\`\n🔢 *Count:* *${wdRecord.count_used}*\n💰 *Amount:* *${formatAmount(wdRecord.amount)}*\n🕒 *Time:* _${timeInfo.fullDateTime}_\n📌 *Status:* *Withdraw Success*\n\nআপনার উইথড্র ব্যালেন্স সফলভাবে পাঠানো হয়েছে। অনুগ্রহ করে আপনার ওয়ালেট চেক করুন।`,
+          { parse_mode: "Markdown", ...getKeyboardForChat(wdRecord.chat_id) },
+        )
+        .catch(() => {}),
+      updateSingleWithdrawCardMessage(
+        ADMIN_ID,
+        query.message.message_id,
+        withdrawalId,
+      ),
     ]);
-
-    bot
-      .sendMessage(
-        wdRecord.chat_id,
-        `🎉 *${toStylishTitle("Withdraw Success")}*\n━━━━━━━━━━━━━━━━━━━━\n🟡 *Method:* *${escapeMarkdownText(wdRecord.payment_method || "Binance")}*\n🆔 *Binance User:* \`${escapeMarkdownText(wdRecord.binance_id)}\`\n🔢 *Count:* *${wdRecord.count_used}*\n💰 *Amount:* *${formatAmount(wdRecord.amount)}*\n🕒 *Time:* _${timeInfo.fullDateTime}_\n📌 *Status:* *Withdraw Success*\n\nআপনার উইথড্র ব্যালেন্স সফলভাবে পাঠানো হয়েছে। অনুগ্রহ করে আপনার ওয়ালেট চেক করুন।`,
-        { parse_mode: "Markdown", ...getKeyboardForChat(wdRecord.chat_id) },
-      )
-      .catch(() => {});
-
-    await updateSingleWithdrawCardMessage(
-      ADMIN_ID,
-      query.message.message_id,
-      withdrawalId,
-    );
 
     return bot.answerCallbackQuery(query.id, {
       text: "Withdraw সম্পন্ন হয়েছে",
@@ -4447,7 +4420,7 @@ bot.on("callback_query", async (query) => {
       return bot.answerCallbackQuery(query.id);
 
     const timeInfo = getDhakaTimeInfo();
-    const userState = await getUserState(wdRecord.chat_id);
+    const userState = await getUserState(wdRecord.chat_id, false);
     const restoredCount =
       Number(userState?.withdrawable_count || 0) +
       Number(wdRecord.count_used || 0);
@@ -4475,21 +4448,19 @@ bot.on("callback_query", async (query) => {
         wallet_balance: restoredWallet,
         last_payment_status: "Withdraw Declined",
       }),
+      bot
+        .sendMessage(
+          wdRecord.chat_id,
+          `❌ *${toStylishTitle("Withdraw Declined")}*\n━━━━━━━━━━━━━━━━━━━━\nআপনার উইথড্র অনুরোধটি অনুমোদন করা যায়নি এবং সংশ্লিষ্ট কাউন্ট ও ব্যালেন্স পুনরায় আপনার ওয়ালেটে যুক্ত করা হয়েছে।\n\n🔢 *Count:* *${wdRecord.count_used}*\n💰 *Amount:* *${formatAmount(wdRecord.amount)}*\n🕒 *Time:* _${timeInfo.fullDateTime}_`,
+          { parse_mode: "Markdown", ...getKeyboardForChat(wdRecord.chat_id) },
+        )
+        .catch(() => {}),
+      updateSingleWithdrawCardMessage(
+        ADMIN_ID,
+        query.message.message_id,
+        withdrawalId,
+      ),
     ]);
-
-    bot
-      .sendMessage(
-        wdRecord.chat_id,
-        `❌ *${toStylishTitle("Withdraw Declined")}*\n━━━━━━━━━━━━━━━━━━━━\nআপনার উইথড্র অনুরোধটি অনুমোদন করা যায়নি এবং সংশ্লিষ্ট কাউন্ট ও ব্যালেন্স পুনরায় আপনার ওয়ালেটে যুক্ত করা হয়েছে।\n\n🔢 *Count:* *${wdRecord.count_used}*\n💰 *Amount:* *${formatAmount(wdRecord.amount)}*\n🕒 *Time:* _${timeInfo.fullDateTime}_`,
-        { parse_mode: "Markdown", ...getKeyboardForChat(wdRecord.chat_id) },
-      )
-      .catch(() => {});
-
-    await updateSingleWithdrawCardMessage(
-      ADMIN_ID,
-      query.message.message_id,
-      withdrawalId,
-    );
 
     return bot.answerCallbackQuery(query.id, { text: "Withdraw বাতিল হয়েছে" });
   }
@@ -4539,7 +4510,6 @@ bot.on("message", async (msg) => {
 
   if (!text) return;
 
-  // Add Country: শুধু Flag ও Country Name (যেমন: 🇨🇳 China)
   if (
     Number(chatId) === Number(ADMIN_ID) &&
     currentState &&
@@ -4586,6 +4556,7 @@ bot.on("message", async (msg) => {
       saveError = insErr;
     }
 
+    cachedCountries = null;
     await upsertUserState(ADMIN_ID, { step: "VERIFIED" });
 
     if (saveError) {
@@ -4605,7 +4576,6 @@ bot.on("message", async (msg) => {
     return sendCountryButtonsList(ADMIN_ID);
   }
 
-  // Set Free, New, Spam & Capacity: space দিয়ে (যেমন: 0.23 0.25 0.15 1200)
   if (
     Number(chatId) === Number(ADMIN_ID) &&
     currentState &&
@@ -4632,6 +4602,7 @@ bot.on("message", async (msg) => {
         .select()
         .maybeSingle();
 
+      cachedCountries = null;
       await upsertUserState(ADMIN_ID, {
         step: "VERIFIED",
         active_report_id: null,
@@ -4817,7 +4788,6 @@ bot.on("message", async (msg) => {
     const displayName = currentState.full_name || tgName;
 
     const unlinkedSuccessReports = walletSummary.unlinkedReports || [];
-
     const datesSet = new Set();
     for (const r of unlinkedSuccessReports) {
       datesSet.add(resolveRowDateAndMonth(r).dateKey);
@@ -4844,54 +4814,56 @@ bot.on("message", async (msg) => {
           created_at_dhaka: timeInfo.fullDateTime,
         },
       ])
-      .select()
+      .select("id")
       .single();
 
     if (wdErr || !createdWd) {
       return sendInstant(chatId, "❌ উইথড্র অনুরোধটি জমা দেওয়া যায়নি।", kb);
     }
 
-    if (unlinkedSuccessReports.length > 0) {
-      await supabase
-        .from("user_reports")
-        .update({ withdrawal_id: createdWd.id })
-        .in(
-          "id",
-          unlinkedSuccessReports.map((r) => r.id),
-        );
-    }
-
-    await upsertUserState(chatId, {
-      step: "VERIFIED",
-      withdrawable_count: 0,
-      wallet_balance: 0,
-      last_payment_status: "Withdraw Pending",
-    });
-
-    await sendInstant(
-      chatId,
-      `⏳ *${toStylishTitle("Withdraw Request Submitted")}*\n━━━━━━━━━━━━━━━━━━━━\n🟡 *Method:* *Binance*\n🆔 *Binance User:* \`${escapeMarkdownText(binanceId)}\`\n🔢 *Count:* *${availCount}*\n💰 *Amount:* *${formatAmount(totalAmount)}*\n🕒 *Time:* _${timeInfo.fullDateTime}_\n\n_আপনার উইথড্র অনুরোধটি যাচাইয়ের জন্য গ্রহণ করা হয়েছে। পেমেন্ট সম্পন্ন হলে আপনাকে জানিয়ে দেওয়া হবে।_`,
-      kb,
-    );
-
-    await bot.sendMessage(
-      ADMIN_ID,
-      `💸 *${toStylishTitle("New Withdraw Request")}*\n━━━━━━━━━━━━━━━━━━━━\n🆔 *Withdraw ID:* \`${createdWd.id}\`\n👤 *Name:* *${escapeMarkdownText(displayName)}*\n🔹 *Username:* ${escapeMarkdownText(usernameDisplay)}\n🆔 *TG ID:* \`${chatId}\`\n🟡 *Method:* *Binance*\n🆔 *Binance User:* \`${escapeMarkdownText(binanceId)}\`\n🔢 *Count:* *${availCount}*  ·  💰 *Amount:* *${formatAmount(totalAmount)}*\n📅 *Dates:* ${escapeMarkdownText(reportDatesStr)}\n🕒 *Time:* _${timeInfo.fullDateTime}_`,
-      {
-        parse_mode: "Markdown",
-        reply_markup: {
-          inline_keyboard: [
-            [
-              {
-                text: "✅ Success",
-                callback_data: `wd_approve_${createdWd.id}`,
-              },
-              { text: "❌ Reject", callback_data: `wd_reject_${createdWd.id}` },
+    await Promise.all([
+      unlinkedSuccessReports.length > 0
+        ? supabase
+            .from("user_reports")
+            .update({ withdrawal_id: createdWd.id })
+            .in(
+              "id",
+              unlinkedSuccessReports.map((r) => r.id),
+            )
+        : Promise.resolve(),
+      upsertUserState(chatId, {
+        step: "VERIFIED",
+        withdrawable_count: 0,
+        wallet_balance: 0,
+        last_payment_status: "Withdraw Pending",
+      }),
+      sendInstant(
+        chatId,
+        `⏳ *${toStylishTitle("Withdraw Request Submitted")}*\n━━━━━━━━━━━━━━━━━━━━\n🟡 *Method:* *Binance*\n🆔 *Binance User:* \`${escapeMarkdownText(binanceId)}\`\n🔢 *Count:* *${availCount}*\n💰 *Amount:* *${formatAmount(totalAmount)}*\n🕒 *Time:* _${timeInfo.fullDateTime}_\n\n_আপনার উইথড্র অনুরোধটি যাচাইয়ের জন্য গ্রহণ করা হয়েছে। পেমেন্ট সম্পন্ন হলে আপনাকে জানিয়ে দেওয়া হবে।_`,
+        kb,
+      ),
+      bot.sendMessage(
+        ADMIN_ID,
+        `💸 *${toStylishTitle("New Withdraw Request")}*\n━━━━━━━━━━━━━━━━━━━━\n🆔 *Withdraw ID:* \`${createdWd.id}\`\n👤 *Name:* *${escapeMarkdownText(displayName)}*\n🔹 *Username:* ${escapeMarkdownText(usernameDisplay)}\n🆔 *TG ID:* \`${chatId}\`\n🟡 *Method:* *Binance*\n🆔 *Binance User:* \`${escapeMarkdownText(binanceId)}\`\n🔢 *Count:* *${availCount}*  ·  💰 *Amount:* *${formatAmount(totalAmount)}*\n📅 *Dates:* ${escapeMarkdownText(reportDatesStr)}\n🕒 *Time:* _${timeInfo.fullDateTime}_`,
+        {
+          parse_mode: "Markdown",
+          reply_markup: {
+            inline_keyboard: [
+              [
+                {
+                  text: "✅ Success",
+                  callback_data: `wd_approve_${createdWd.id}`,
+                },
+                {
+                  text: "❌ Reject",
+                  callback_data: `wd_reject_${createdWd.id}`,
+                },
+              ],
             ],
-          ],
+          },
         },
-      },
-    );
+      ),
+    ]);
     return;
   }
 
@@ -5021,34 +4993,33 @@ bot.on("message", async (msg) => {
         `✅ *${toStylishTitle("Digit Submitted")}*\n━━━━━━━━━━━━━━━━━━━━\n📱 *Number:* \`${targetNumber}\`\n🔢 *Digit:* \`${escapeMarkdownText(digitNumber)}\`\n_আপনার ডিজিটটি গ্রহণ করা হয়েছে। অনুগ্রহ করে যাচাইয়ের জন্য অপেক্ষা করুন।_`,
         kb,
       ),
-    ]);
-
-    bot.sendMessage(
-      ADMIN_ID,
-      `🔐 *${toStylishTitle("Digit Submitted")}*\n` +
-        `━━━━━━━━━━━━━━━━━━━━\n` +
-        `👤 *Name:* *${escapeMarkdownText(reporterName)}*\n` +
-        `🆔 *TG ID:* \`${chatId}\`` +
-        `${highlightNumberBlock(targetNumber)}` +
-        `🔢 *Digit:* \`${escapeMarkdownText(digitNumber)}\``,
-      {
-        parse_mode: "Markdown",
-        reply_markup: {
-          inline_keyboard: [
-            [
-              {
-                text: "✅ Success",
-                callback_data: `digitsuccess_${reportId}_${chatId}`,
-              },
-              {
-                text: "❌ Reject",
-                callback_data: `digitreject_${reportId}_${chatId}`,
-              },
+      bot.sendMessage(
+        ADMIN_ID,
+        `🔐 *${toStylishTitle("Digit Submitted")}*\n` +
+          `━━━━━━━━━━━━━━━━━━━━\n` +
+          `👤 *Name:* *${escapeMarkdownText(reporterName)}*\n` +
+          `🆔 *TG ID:* \`${chatId}\`` +
+          `${highlightNumberBlock(targetNumber)}` +
+          `🔢 *Digit:* \`${escapeMarkdownText(digitNumber)}\``,
+        {
+          parse_mode: "Markdown",
+          reply_markup: {
+            inline_keyboard: [
+              [
+                {
+                  text: "✅ Success",
+                  callback_data: `digitsuccess_${reportId}_${chatId}`,
+                },
+                {
+                  text: "❌ Reject",
+                  callback_data: `digitreject_${reportId}_${chatId}`,
+                },
+              ],
             ],
-          ],
+          },
         },
-      },
-    );
+      ),
+    ]);
     return;
   }
 
@@ -5072,7 +5043,5 @@ bot.on("message", async (msg) => {
     await sendInstant(chatId, `🔢 *Direct Report*\n${infoFooter}`, kb);
   }
 });
-
-// Automatic success disabled — admin approves manually after checking
 
 console.log("Bot is running in Fast Mode...");
