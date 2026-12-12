@@ -30,7 +30,9 @@ let lastSettingsFetchMs = 0;
 let lastCountriesFetchMs = 0;
 
 const userStateCache = new Map();
-const USER_CACHE_TTL_MS = 5000;
+const joinCheckCache = new Map();
+const USER_CACHE_TTL_MS = 10000;
+const JOIN_CACHE_TTL_MS = 20000;
 const SETTINGS_CACHE_TTL_MS = 5000;
 const COUNTRIES_CACHE_TTL_MS = 5000;
 
@@ -40,9 +42,9 @@ const supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
 
 const bot = new TelegramBot(token, {
   polling: {
-    interval: 80,
+    interval: 50,
     autoStart: true,
-    params: { timeout: 25 },
+    params: { timeout: 10, limit: 100 },
   },
 });
 
@@ -228,16 +230,29 @@ async function getBotSettingsSnapshot(forceFresh = false) {
   return cachedSettingsRow || null;
 }
 
-async function checkUserJoinedAllRequired(userId) {
+async function checkUserJoinedAllRequired(userId, forceFresh = false) {
   if (!REQUIRED_CHATS || REQUIRED_CHATS.length === 0) {
     return { ok: true, missing: [] };
+  }
+
+  const numUserId = Number(userId);
+  const now = Date.now();
+  const cached = joinCheckCache.get(numUserId);
+
+  if (
+    !forceFresh &&
+    cached &&
+    now - cached.checkedAt < JOIN_CACHE_TTL_MS &&
+    cached.result.ok
+  ) {
+    return cached.result;
   }
 
   const allowedStatuses = new Set(["member", "administrator", "creator"]);
   const results = await Promise.all(
     REQUIRED_CHATS.map(async (item) => {
       try {
-        const member = await bot.getChatMember(item.chatId, userId);
+        const member = await bot.getChatMember(item.chatId, numUserId);
         const ok = Boolean(member && allowedStatuses.has(member.status));
         return { item, ok };
       } catch (_) {
@@ -247,10 +262,18 @@ async function checkUserJoinedAllRequired(userId) {
   );
 
   const missing = results.filter((r) => !r.ok).map((r) => r.item);
-  return {
+  const result = {
     ok: missing.length === 0,
     missing,
   };
+
+  if (result.ok) {
+    joinCheckCache.set(numUserId, { result, checkedAt: now });
+  } else {
+    joinCheckCache.delete(numUserId);
+  }
+
+  return result;
 }
 
 function sendForceJoinPrompt(chatId, missingList = REQUIRED_CHATS) {
@@ -1550,7 +1573,6 @@ async function createUserReport(
   return data;
 }
 
-// Bot OFF থাকলে নম্বর ডেটাবেসে সেভ হয় না ও মেইনটেন্যান্স নোটিস দেখায়
 async function handleDirectReportSubmission(
   chatId,
   cleanNumber,
@@ -2915,7 +2937,6 @@ async function sendAdminDashboardMenu(chatId) {
     botActive,
     currentHoldHours,
     currentVerifySec,
-    withdrawEnabled,
     pendingRes,
     countries,
     fallbackRate,
@@ -2923,16 +2944,15 @@ async function sendAdminDashboardMenu(chatId) {
     getBotActiveStatus(true),
     getHoldHours(),
     getVerifySeconds(),
-    getWithdrawSystemEnabled(),
     supabase.from("withdrawals").select("id, amount").eq("status", "PENDING"),
     getAllCountries(true),
     getUserWorkRate(),
   ]);
 
-  const accounting = await getAdminBalanceAccountingSummary(
-    fallbackRate,
-    countries,
-  );
+  const [withdrawEnabled, accounting] = await Promise.all([
+    getWithdrawSystemEnabled(),
+    getAdminBalanceAccountingSummary(fallbackRate, countries),
+  ]);
 
   const pendingRows = pendingRes.data || [];
   const pendingCount = pendingRows.length;
@@ -3325,7 +3345,7 @@ bot.onText(/\/start/, async (msg) => {
   );
 });
 
-// Inline Buttons (Instant ACK on click)
+// Inline Buttons (Instant ACK + Cached Join Check)
 bot.on("callback_query", async (query) => {
   const data = query.data;
   if (!query.message || query.message.chat?.type !== "private") {
@@ -3376,9 +3396,11 @@ bot.on("callback_query", async (query) => {
     return;
   }
 
+  // Acknowledge click immediately so loading spinner disappears right away
+  ackCallback(query.id);
+
   if (data === "force_join_verify") {
-    await ackCallback(query.id);
-    const check = await checkUserJoinedAllRequired(clickerId);
+    const check = await checkUserJoinedAllRequired(clickerId, true);
     if (!check.ok) {
       return sendForceJoinPrompt(clickerChatId, check.missing);
     }
@@ -3431,9 +3453,6 @@ bot.on("callback_query", async (query) => {
       getKeyboardForChat(clickerChatId),
     );
   }
-
-  // Acknowledge click immediately so UI feels instant
-  await ackCallback(query.id);
 
   if (Number(clickerId) !== Number(ADMIN_ID)) {
     const joinCheck = await checkUserJoinedAllRequired(clickerId);
