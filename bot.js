@@ -1831,12 +1831,18 @@ async function sendUserWithdrawHistory(chatId) {
 }
 
 async function sendPendingNumbersList(adminChatId, searchQuery = null) {
-  const pendingRes = await supabase
-    .from("user_reports")
-    .select("id, chat_id, full_name, report_number, digit_code")
-    .eq("status", "PENDING_26H")
-    .order("id", { ascending: false })
-    .limit(200);
+  const [pendingRes, countries, fallbackRate] = await Promise.all([
+    supabase
+      .from("user_reports")
+      .select(
+        "id, chat_id, full_name, report_number, digit_code, rate_earned, country_id, country_name",
+      )
+      .eq("status", "PENDING_26H")
+      .order("id", { ascending: false })
+      .limit(200),
+    getAllCountries(false),
+    getUserWorkRate(),
+  ]);
 
   if (pendingRes.error) {
     return sendInstant(
@@ -1860,6 +1866,32 @@ async function sendPendingNumbersList(adminChatId, searchQuery = null) {
       return matchesRaw || matchesDigits;
     });
   }
+
+  const resolvePendingRowRate = (row) => {
+    if (Number(row.rate_earned) > 0) {
+      return Number(row.rate_earned);
+    }
+    let matchedCountry = null;
+    if (row.country_id) {
+      matchedCountry =
+        countries.find((c) => Number(c.id) === Number(row.country_id)) || null;
+    }
+    if (!matchedCountry && row.country_name) {
+      const cleanName = String(row.country_name).trim().toLowerCase();
+      matchedCountry =
+        countries.find(
+          (c) =>
+            String(c.country_name || "")
+              .trim()
+              .toLowerCase() === cleanName,
+        ) || null;
+    }
+    if (!matchedCountry && row.report_number) {
+      matchedCountry =
+        detectCountryFromNumber(row.report_number, countries).country || null;
+    }
+    return getCountryRateForReport(matchedCountry, fallbackRate);
+  };
 
   if (pendingRows.length === 0) {
     return sendInstant(
@@ -1887,12 +1919,19 @@ async function sendPendingNumbersList(adminChatId, searchQuery = null) {
     );
   }
 
+  const grandTotalRate = pendingRows.reduce(
+    (sum, r) => Number((sum + resolvePendingRowRate(r)).toFixed(4)),
+    0,
+  );
+
   const titleText = cleanQuery
     ? `🔍 Search: \`${cleanQuery}\` (${pendingRows.length})`
     : `All Pending Numbers (${pendingRows.length})`;
 
   let outText =
-    `⏳ *${toStylishTitle(titleText)}*\n` + `━━━━━━━━━━━━━━━━━━━━\n`;
+    `⏳ *${toStylishTitle(titleText)}*\n` +
+    `💵 *Total Rate:* *${formatAmount(grandTotalRate)}*\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n`;
 
   const inlineRows = [
     [
@@ -1917,21 +1956,26 @@ async function sendPendingNumbersList(adminChatId, searchQuery = null) {
         uid,
         name: row.full_name || `User ${uid}`,
         rows: [],
+        userTotalRate: 0,
       });
     }
-    groupedByUser.get(uid).rows.push(row);
+    const grp = groupedByUser.get(uid);
+    const rowRate = resolvePendingRowRate(row);
+    grp.rows.push({ ...row, _rate: rowRate });
+    grp.userTotalRate = Number((grp.userTotalRate + rowRate).toFixed(4));
   }
 
   let globalIdx = 0;
   for (const grp of groupedByUser.values()) {
     const safeName = escapeMarkdownText(grp.name);
-    outText += `\n👤 *${safeName}* (\`${grp.uid}\`) · Pending: *${grp.rows.length}*\n`;
+    outText += `\n👤 *${safeName}* (\`${grp.uid}\`) · Pending: *${grp.rows.length}* · Rate: *${formatAmount(grp.userTotalRate)}*\n`;
 
     for (const row of grp.rows) {
       globalIdx += 1;
       const safeNum = escapeMarkdownText(row.report_number || "N/A");
       const safeDigit = escapeMarkdownText(row.digit_code || "-");
-      outText += `  ${globalIdx}. 📱 \`${safeNum}\` · 🔢 \`${safeDigit}\`\n`;
+      const rateLabel = formatAmount(row._rate);
+      outText += `  ${globalIdx}. 📱 \`${safeNum}\` · 🔢 \`${safeDigit}\` · 💵 *${rateLabel}*\n`;
     }
 
     const userBatchBtns = [];
