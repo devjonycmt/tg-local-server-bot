@@ -2022,6 +2022,143 @@ async function sendPendingNumbersList(adminChatId, searchQuery = null) {
   }
 }
 
+async function sendNotWithdrawnNumbersList(adminChatId) {
+  const [reportsRes, countries, fallbackRate] = await Promise.all([
+    supabase
+      .from("user_reports")
+      .select(
+        "id, chat_id, full_name, report_number, digit_code, rate_earned, country_id, country_name, report_date, withdrawal_id",
+      )
+      .eq("status", "DIGIT_SUCCESS")
+      .is("withdrawal_id", null)
+      .order("id", { ascending: false })
+      .limit(400),
+    getAllCountries(false),
+    getUserWorkRate(),
+  ]);
+
+  if (reportsRes.error) {
+    return sendInstant(
+      adminChatId,
+      "❌ Not Withdrawn নম্বর তালিকা লোড করা যায়নি।",
+      getKeyboardForChat(adminChatId),
+    );
+  }
+
+  const rows = (reportsRes.data || []).filter(
+    (r) => Number(r.chat_id) !== Number(ADMIN_ID),
+  );
+
+  if (rows.length === 0) {
+    return sendInstant(
+      adminChatId,
+      `🔢 *${toStylishTitle("Not Withdrawn Numbers")}*\n` +
+        `━━━━━━━━━━━━━━━━━━━━\n` +
+        `_বর্তমানে এমন কোনো ইউজার বা নম্বর নেই যার উইথড্র বাকি আছে।_`,
+      getKeyboardForChat(adminChatId),
+    );
+  }
+
+  const getRowRate = (r) => {
+    if (Number(r.rate_earned) > 0) return Number(r.rate_earned);
+    let matchedCountry = null;
+    if (r.country_id) {
+      matchedCountry =
+        countries.find((c) => Number(c.id) === Number(r.country_id)) || null;
+    }
+    if (!matchedCountry && r.country_name) {
+      const cleanName = String(r.country_name).trim().toLowerCase();
+      matchedCountry =
+        countries.find(
+          (c) =>
+            String(c.country_name || "")
+              .trim()
+              .toLowerCase() === cleanName,
+        ) || null;
+    }
+    if (!matchedCountry && r.report_number) {
+      matchedCountry =
+        detectCountryFromNumber(r.report_number, countries).country || null;
+    }
+    return getCountryRateForReport(matchedCountry, fallbackRate);
+  };
+
+  const groupedByUser = new Map();
+  let grandTotalAmount = 0;
+
+  for (const r of rows) {
+    const uid = Number(r.chat_id);
+    if (!groupedByUser.has(uid)) {
+      groupedByUser.set(uid, {
+        uid,
+        name: r.full_name || `User ${uid}`,
+        items: [],
+        userTotalAmount: 0,
+      });
+    }
+    const grp = groupedByUser.get(uid);
+    const rateVal = getRowRate(r);
+    grp.items.push({ ...r, _rate: rateVal });
+    grp.userTotalAmount = Number((grp.userTotalAmount + rateVal).toFixed(4));
+    grandTotalAmount = Number((grandTotalAmount + rateVal).toFixed(4));
+  }
+
+  const sortedUsers = Array.from(groupedByUser.values()).sort(
+    (a, b) => b.items.length - a.items.length,
+  );
+
+  let outText =
+    `🔢 *${toStylishTitle("Not Withdrawn Numbers")}*\n` +
+    `━━━━━━━━━━━━━━━━━━━━\n` +
+    `• *Users:* *${sortedUsers.length}*  ·  *Total Nos:* *${rows.length}*\n` +
+    `• *Total Unwithdrawn Amount:* *${formatAmount(grandTotalAmount)}*\n`;
+
+  const actionRows = [];
+  let globalIdx = 0;
+
+  for (const grp of sortedUsers) {
+    const safeName = escapeMarkdownText(grp.name);
+    outText += `\n👤 *${safeName}* (\`${grp.uid}\`) · *${grp.items.length} nos* · *${formatAmount(grp.userTotalAmount)}*\n`;
+
+    for (const item of grp.items) {
+      globalIdx += 1;
+      const safeNum = escapeMarkdownText(item.report_number || "N/A");
+      const safeDigit = escapeMarkdownText(item.digit_code || "-");
+      const safeDate = escapeMarkdownText(item.report_date || "");
+      const datePart = safeDate ? ` · _${safeDate}_` : "";
+      outText += `  ${globalIdx}. 📱 \`${safeNum}\` · 🔢 \`${safeDigit}\` · 💵 *${formatAmount(item._rate)}*${datePart}\n`;
+    }
+
+    actionRows.push([
+      {
+        text: sanitizeButtonText(
+          `👤 ${grp.name} (${grp.items.length} nos · ${formatAmount(grp.userTotalAmount)})`,
+        ),
+        callback_data: `usr_view_${grp.uid}`,
+      },
+    ]);
+  }
+
+  if (outText.length > 3800) {
+    outText = `${outText.slice(0, 3750).trim()}\n\n_...তালিকা দীর্ঘ হওয়ায় প্রথম অংশ প্রদর্শিত হয়েছে।_`;
+  }
+
+  const replyMarkup =
+    actionRows.length > 0 && actionRows.length <= 35
+      ? { inline_keyboard: actionRows }
+      : getKeyboardForChat(adminChatId);
+
+  try {
+    return await sendInstant(adminChatId, outText.trim(), {
+      reply_markup: replyMarkup.inline_keyboard ? replyMarkup : undefined,
+    });
+  } catch (_) {
+    return bot.sendMessage(adminChatId, outText.replace(/[*_`]/g, "").trim(), {
+      reply_markup: replyMarkup.inline_keyboard ? replyMarkup : undefined,
+    });
+  }
+}
+
 async function sendFreezeConfirmationPrompt(
   adminChatId,
   reportId,
@@ -3069,9 +3206,15 @@ async function sendAdminDashboardMenu(chatId) {
           ],
           [
             { text: "💵 User Balances", callback_data: "adm_user_balances" },
-            { text: "👤 User Info", callback_data: "adm_user_info" },
+            {
+              text: "🔢 Not Withdrawn Nos",
+              callback_data: "adm_not_withdrawn",
+            },
           ],
-          [{ text: "👥 All Users", callback_data: "adm_all_users" }],
+          [
+            { text: "👤 User Info", callback_data: "adm_user_info" },
+            { text: "👥 All Users", callback_data: "adm_all_users" },
+          ],
         ],
       },
     },
@@ -3440,7 +3583,6 @@ bot.on("callback_query", async (query) => {
     return;
   }
 
-  // Acknowledge click immediately so loading spinner disappears right away
   ackCallback(query.id);
 
   if (data === "force_join_verify") {
@@ -3715,6 +3857,9 @@ bot.on("callback_query", async (query) => {
   } else if (data === "adm_user_balances") {
     if (Number(clickerId) !== Number(ADMIN_ID)) return;
     return sendUserBalancesBreakdown(ADMIN_ID);
+  } else if (data === "adm_not_withdrawn") {
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
+    return sendNotWithdrawnNumbersList(ADMIN_ID);
   } else if (data === "adm_user_info") {
     if (Number(clickerId) !== Number(ADMIN_ID)) return;
     return promptUserInfoLookup(ADMIN_ID);
