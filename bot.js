@@ -1193,7 +1193,11 @@ async function manuallyApprovePendingReport(reportId) {
   };
 }
 
-async function manuallyApproveUserBatch(targetUserId, limitCount = null) {
+async function manuallyApproveUserBatch(
+  targetUserId,
+  limitCount = null,
+  filterDateKey = null,
+) {
   const uid = Number(targetUserId);
   if (!uid || isNaN(uid)) {
     return { ok: false, message: "সঠিক User ID পাওয়া যায়নি।" };
@@ -1210,8 +1214,15 @@ async function manuallyApproveUserBatch(targetUserId, limitCount = null) {
     query = query.limit(Number(limitCount));
   }
 
-  const { data: pendingRows, error } = await query;
-  if (error || !pendingRows || pendingRows.length === 0) {
+  const { data: rawPendingRows, error } = await query;
+  let pendingRows = rawPendingRows || [];
+  if (filterDateKey) {
+    pendingRows = pendingRows.filter(
+      (r) => resolveRowDateAndMonth(r).dateKey === filterDateKey,
+    );
+  }
+
+  if (error || pendingRows.length === 0) {
     return {
       ok: false,
       message: "এই ইউজারের কোনো Pending নম্বর খুঁজে পাওয়া যায়নি।",
@@ -1315,6 +1326,228 @@ async function manuallyApproveUserBatch(targetUserId, limitCount = null) {
     userName:
       initialState?.full_name || pendingRows[0]?.full_name || `User ${uid}`,
     uid,
+  };
+}
+
+async function manuallyApproveDatePending(targetDateKey) {
+  const { data: allPending, error } = await supabase
+    .from("user_reports")
+    .select("*")
+    .eq("status", "PENDING_26H")
+    .order("id", { ascending: true });
+
+  if (error || !allPending || allPending.length === 0) {
+    return {
+      ok: false,
+      message: "সাকসেস করার মতো কোনো Pending নম্বর নেই।",
+    };
+  }
+
+  const dateRows = allPending.filter(
+    (r) => resolveRowDateAndMonth(r).dateKey === targetDateKey,
+  );
+
+  if (dateRows.length === 0) {
+    return {
+      ok: false,
+      message: `${targetDateKey} তারিখের কোনো Pending নম্বর বাকি নেই।`,
+    };
+  }
+
+  const byUser = new Map();
+  for (const row of dateRows) {
+    const uid = Number(row.chat_id);
+    if (!byUser.has(uid)) byUser.set(uid, []);
+    byUser.get(uid).push(row);
+  }
+
+  const [fallbackRate, countries] = await Promise.all([
+    getUserWorkRate(),
+    getAllCountries(false),
+  ]);
+
+  const maturedTime = getDhakaTimeInfo();
+  let totalApproved = 0;
+  let totalWalletAdded = 0;
+  const userSummaries = [];
+  const allReportUpdates = [];
+
+  for (const [uid, rows] of byUser.entries()) {
+    const initialState = await getUserState(uid, false);
+    let runningNewBalance = Number(initialState?.new_balance || 0);
+    let runningWalletBalance = Number(initialState?.wallet_balance || 0);
+    let runningSuccessCount = Number(initialState?.success_count || 0);
+    let runningWithdrawableCount = Number(
+      initialState?.withdrawable_count || 0,
+    );
+    let userAdded = 0;
+    const approvedList = [];
+
+    for (const row of rows) {
+      const matchedCountry =
+        countries.find((c) => Number(c.id) === Number(row.country_id)) ||
+        detectCountryFromNumber(row.report_number, countries).country;
+
+      const earnedRate =
+        Number(row.rate_earned) > 0
+          ? Number(row.rate_earned)
+          : getCountryRateForReport(matchedCountry, fallbackRate);
+
+      const transferAmount =
+        runningNewBalance > 0
+          ? Number(Math.min(runningNewBalance, earnedRate).toFixed(4))
+          : Number(earnedRate.toFixed(4));
+
+      runningNewBalance = Number(
+        Math.max(0, runningNewBalance - transferAmount).toFixed(4),
+      );
+      runningWalletBalance = Number(
+        (runningWalletBalance + transferAmount).toFixed(4),
+      );
+      runningSuccessCount += 1;
+      runningWithdrawableCount += 1;
+      userAdded = Number((userAdded + transferAmount).toFixed(4));
+      totalApproved += 1;
+      totalWalletAdded = Number((totalWalletAdded + transferAmount).toFixed(4));
+      approvedList.push({
+        number: row.report_number || "N/A",
+        digit: row.digit_code || "-",
+        amount: transferAmount,
+      });
+
+      allReportUpdates.push(
+        updateReportById(row.id, {
+          status: "DIGIT_SUCCESS",
+          country_id: matchedCountry?.id || row.country_id || null,
+          country_name:
+            matchedCountry?.country_name || row.country_name || null,
+          rate_earned: earnedRate,
+          report_date: row.report_date || maturedTime.reportDate,
+          report_month: row.report_month || maturedTime.reportMonth,
+          created_at_dhaka: row.created_at_dhaka || maturedTime.fullDateTime,
+        }),
+      );
+    }
+
+    allReportUpdates.push(
+      upsertUserState(uid, {
+        step: "VERIFIED",
+        success_count: runningSuccessCount,
+        withdrawable_count: runningWithdrawableCount,
+        wallet_balance: runningWalletBalance,
+        new_balance: runningNewBalance,
+      }),
+    );
+
+    const userName =
+      initialState?.full_name || rows[0]?.full_name || `User ${uid}`;
+    if (approvedList.length > 0) {
+      const reportLines = approvedList
+        .slice(0, 20)
+        .map(
+          (item, i) =>
+            `  ${i + 1}. 📱 \`${escapeMarkdownText(item.number)}\` · 🔢 \`${escapeMarkdownText(item.digit)}\` · *+${formatAmount(item.amount)}*`,
+        )
+        .join("\n");
+
+      sendInstant(
+        uid,
+        `🔔 *${toStylishTitle("Report Approved & Wallet Credited")}*\n` +
+          `━━━━━━━━━━━━━━━━━━━━\n` +
+          `📅 *Date:* *${escapeMarkdownText(targetDateKey)}*\n` +
+          `${reportLines}\n\n` +
+          `• *Approved Count:* *+${approvedList.length}*\n` +
+          `• *Added to Wallet:* *+${formatAmount(userAdded)}*\n` +
+          `• *Wallet Balance:* *${formatAmount(runningWalletBalance)}*`,
+        getKeyboardForChat(uid),
+      ).catch(() => {});
+    }
+
+    userSummaries.push({
+      uid,
+      userName,
+      count: approvedList.length,
+      added: userAdded,
+    });
+  }
+
+  await Promise.all(allReportUpdates);
+
+  return {
+    ok: true,
+    dateKey: targetDateKey,
+    totalApproved,
+    totalWalletAdded,
+    userCount: byUser.size,
+    userSummaries,
+  };
+}
+
+async function manuallyFreezeDatePending(targetDateKey) {
+  const { data: allPending, error } = await supabase
+    .from("user_reports")
+    .select("*")
+    .eq("status", "PENDING_26H")
+    .order("id", { ascending: true });
+
+  if (error || !allPending || allPending.length === 0) {
+    return {
+      ok: false,
+      message: "ফ্রোজেন করার মতো কোনো Pending নম্বর নেই।",
+    };
+  }
+
+  const dateRows = allPending.filter(
+    (r) => resolveRowDateAndMonth(r).dateKey === targetDateKey,
+  );
+
+  if (dateRows.length === 0) {
+    return {
+      ok: false,
+      message: `${targetDateKey} তারিখের কোনো Pending নম্বর বাকি নেই।`,
+    };
+  }
+
+  const byUser = new Map();
+  for (const row of dateRows) {
+    const uid = Number(row.chat_id);
+    if (!byUser.has(uid)) byUser.set(uid, []);
+    byUser.get(uid).push(row);
+  }
+
+  const timeInfo = getDhakaTimeInfo();
+  await Promise.all(
+    dateRows.map((row) => updateReportById(row.id, { status: "FROZEN" })),
+  );
+
+  for (const [uid, rows] of byUser.entries()) {
+    const numsPreview = rows
+      .slice(0, 15)
+      .map(
+        (r, i) =>
+          `  ${i + 1}. 📱 \`${escapeMarkdownText(r.report_number || "N/A")}\` · 🔢 \`${escapeMarkdownText(r.digit_code || "-")}\``,
+      )
+      .join("\n");
+
+    bot
+      .sendMessage(
+        uid,
+        `🧊 *${toStylishTitle("Date Accounts Frozen")}*\n` +
+          `━━━━━━━━━━━━━━━━━━━━\n` +
+          `📅 *Date:* *${escapeMarkdownText(targetDateKey)}*\n` +
+          `🧊 *Frozen Count:* *${rows.length}*\n\n` +
+          `${numsPreview}\n\n` +
+          `🕒 _${timeInfo.fullDateTime}_`,
+        { parse_mode: "Markdown", ...getKeyboardForChat(uid) },
+      )
+      .catch(() => {});
+  }
+
+  return {
+    ok: true,
+    dateKey: targetDateKey,
+    totalFrozen: dateRows.length,
+    userCount: byUser.size,
   };
 }
 
@@ -1830,16 +2063,20 @@ async function sendUserWithdrawHistory(chatId) {
   return sendInstant(chatId, outText.trim(), getKeyboardForChat(chatId));
 }
 
-async function sendPendingNumbersList(adminChatId, searchQuery = null) {
+async function sendPendingNumbersList(
+  adminChatId,
+  searchQuery = null,
+  selectedDateKey = null,
+) {
   const [pendingRes, countries, fallbackRate] = await Promise.all([
     supabase
       .from("user_reports")
       .select(
-        "id, chat_id, full_name, report_number, digit_code, rate_earned, country_id, country_name",
+        "id, chat_id, full_name, report_number, digit_code, rate_earned, country_id, country_name, report_date, report_month, created_at",
       )
       .eq("status", "PENDING_26H")
       .order("id", { ascending: false })
-      .limit(200),
+      .limit(400),
     getAllCountries(false),
     getUserWorkRate(),
   ]);
@@ -1855,17 +2092,6 @@ async function sendPendingNumbersList(adminChatId, searchQuery = null) {
   let pendingRows = pendingRes.data || [];
   const cleanQuery = searchQuery ? String(searchQuery).trim() : "";
   const cleanQueryDigits = normalizePhoneDigits(cleanQuery);
-
-  if (cleanQuery) {
-    pendingRows = pendingRows.filter((row) => {
-      const rawNum = String(row.report_number || "").toLowerCase();
-      const numDigits = normalizePhoneDigits(row.report_number || "");
-      const matchesRaw = rawNum.includes(cleanQuery.toLowerCase());
-      const matchesDigits =
-        cleanQueryDigits.length > 0 && numDigits.includes(cleanQueryDigits);
-      return matchesRaw || matchesDigits;
-    });
-  }
 
   const resolvePendingRowRate = (row) => {
     if (Number(row.rate_earned) > 0) {
@@ -1893,26 +2119,106 @@ async function sendPendingNumbersList(adminChatId, searchQuery = null) {
     return getCountryRateForReport(matchedCountry, fallbackRate);
   };
 
+  if (cleanQuery) {
+    pendingRows = pendingRows.filter((row) => {
+      const rawNum = String(row.report_number || "").toLowerCase();
+      const numDigits = normalizePhoneDigits(row.report_number || "");
+      const matchesRaw = rawNum.includes(cleanQuery.toLowerCase());
+      const matchesDigits =
+        cleanQueryDigits.length > 0 && numDigits.includes(cleanQueryDigits);
+      return matchesRaw || matchesDigits;
+    });
+  } else if (!selectedDateKey) {
+    if (pendingRows.length === 0) {
+      return sendInstant(
+        adminChatId,
+        `⏳ *${toStylishTitle("All Pending Numbers")}*\n━━━━━━━━━━━━━━━━━━━━\n_বর্তমানে কোনো Pending নম্বর নেই।_`,
+        {
+          reply_markup: {
+            inline_keyboard: [
+              [
+                {
+                  text: "🔍 Search Frozen Num",
+                  callback_data: "search_pending_num",
+                },
+              ],
+            ],
+          },
+        },
+      );
+    }
+
+    const byDateMap = new Map();
+    let grandTotalCount = 0;
+    let grandTotalRate = 0;
+
+    for (const row of pendingRows) {
+      const { dateKey } = resolveRowDateAndMonth(row);
+      const rateVal = resolvePendingRowRate(row);
+      if (!byDateMap.has(dateKey)) {
+        byDateMap.set(dateKey, { dateKey, count: 0, totalRate: 0 });
+      }
+      const dEntry = byDateMap.get(dateKey);
+      dEntry.count += 1;
+      dEntry.totalRate = Number((dEntry.totalRate + rateVal).toFixed(4));
+      grandTotalCount += 1;
+      grandTotalRate = Number((grandTotalRate + rateVal).toFixed(4));
+    }
+
+    const sortedDates = Array.from(byDateMap.values()).sort((a, b) =>
+      b.dateKey.localeCompare(a.dateKey),
+    );
+
+    let dateListText =
+      `⏳ *${toStylishTitle("Pending Dates")}*\n` +
+      `━━━━━━━━━━━━━━━━━━━━\n` +
+      `• *Dates:* *${sortedDates.length}*  ·  *Total Pending:* *${grandTotalCount}*  ·  *Rate:* *${formatAmount(grandTotalRate)}*\n\n` +
+      `_কোনো তারিখের Pending নম্বর দেখতে বা Success/Frozen করতে নিচের Date বাটনে চাপুন:_`;
+
+    const dateButtons = sortedDates.map((d) => [
+      {
+        text: sanitizeButtonText(
+          `📅 ${d.dateKey} (${d.count} nos · ${formatAmount(d.totalRate)})`,
+        ),
+        callback_data: `pend_date_${d.dateKey}`,
+      },
+    ]);
+
+    dateButtons.push([
+      { text: "🔍 Search Frozen Num", callback_data: "search_pending_num" },
+      {
+        text: "⚡ Success All Remaining",
+        callback_data: "batch_ok_all_remaining",
+      },
+    ]);
+
+    return sendInstant(adminChatId, dateListText, {
+      reply_markup: { inline_keyboard: dateButtons.slice(0, 45) },
+    });
+  }
+
+  if (selectedDateKey) {
+    pendingRows = pendingRows.filter(
+      (row) => resolveRowDateAndMonth(row).dateKey === selectedDateKey,
+    );
+  }
+
   if (pendingRows.length === 0) {
     return sendInstant(
       adminChatId,
       cleanQuery
         ? `🔍 *${toStylishTitle("Pending Search Result")}*\n━━━━━━━━━━━━━━━━━━━━\n📱 *Query:* \`${cleanQuery}\`\n_এই নম্বরের সাথে মিলে যাওয়া কোনো Pending অ্যাকাউন্ট পাওয়া যায়নি।_`
-        : `⏳ *${toStylishTitle("All Pending Numbers")}*\n━━━━━━━━━━━━━━━━━━━━\n_বর্তমানে কোনো Pending নম্বর নেই।_`,
+        : `📅 *${toStylishTitle(`Date: ${selectedDateKey}`)}*\n━━━━━━━━━━━━━━━━━━━━\n_এই তারিখে কোনো Pending নম্বর বাকি নেই।_`,
       {
         reply_markup: {
           inline_keyboard: [
-            [{ text: "🔍 Search Number", callback_data: "search_pending_num" }],
-            ...(cleanQuery
-              ? [
-                  [
-                    {
-                      text: "📋 Show All Pending",
-                      callback_data: "rep_all_pending",
-                    },
-                  ],
-                ]
-              : []),
+            [{ text: "⬅️ Back to Dates", callback_data: "rep_all_pending" }],
+            [
+              {
+                text: "🔍 Search Frozen Num",
+                callback_data: "search_pending_num",
+              },
+            ],
           ],
         },
       },
@@ -1926,27 +2232,30 @@ async function sendPendingNumbersList(adminChatId, searchQuery = null) {
 
   const titleText = cleanQuery
     ? `🔍 Search: \`${cleanQuery}\` (${pendingRows.length})`
-    : `All Pending Numbers (${pendingRows.length})`;
+    : `Pending (${selectedDateKey}) · ${pendingRows.length}`;
 
   let outText =
     `⏳ *${toStylishTitle(titleText)}*\n` +
     `💵 *Total Rate:* *${formatAmount(grandTotalRate)}*\n` +
     `━━━━━━━━━━━━━━━━━━━━\n`;
 
-  const inlineRows = [
-    [
-      { text: "🔍 Search Frozen Num", callback_data: "search_pending_num" },
-      {
-        text: "⚡ Success All Remaining",
-        callback_data: "batch_ok_all_remaining",
-      },
-    ],
-  ];
-  if (cleanQuery) {
+  const inlineRows = [];
+  if (selectedDateKey) {
     inlineRows.push([
-      { text: "📋 Show All Pending", callback_data: "rep_all_pending" },
+      {
+        text: sanitizeButtonText(`✅ Success (${selectedDateKey})`),
+        callback_data: `batch_date_ok_${selectedDateKey}`,
+      },
+      {
+        text: sanitizeButtonText(`🧊 Frozen (${selectedDateKey})`),
+        callback_data: `batch_date_freeze_${selectedDateKey}`,
+      },
     ]);
   }
+  inlineRows.push([
+    { text: "⬅️ Back to Dates", callback_data: "rep_all_pending" },
+    { text: "🔍 Search Frozen Num", callback_data: "search_pending_num" },
+  ]);
 
   const groupedByUser = new Map();
   for (const row of pendingRows) {
@@ -3800,6 +4109,53 @@ bot.on("callback_query", async (query) => {
   } else if (data === "adm_set_verify_sec") {
     if (Number(clickerId) !== Number(ADMIN_ID)) return;
     return promptVerifySecondsInput(ADMIN_ID);
+  } else if (data.startsWith("pend_date_")) {
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
+    const targetDateKey = data.replace(/^pend_date_/, "");
+    return sendPendingNumbersList(ADMIN_ID, null, targetDateKey);
+  } else if (data.startsWith("batch_date_ok_")) {
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
+    const targetDateKey = data.replace(/^batch_date_ok_/, "");
+    const res = await manuallyApproveDatePending(targetDateKey);
+    if (!res.ok) {
+      return sendInstant(ADMIN_ID, `⚠️ ${res.message}`, kb);
+    }
+    const timeInfo = getDhakaTimeInfo();
+    const doneMsg =
+      `✅ *${toStylishTitle(`Date Success (${res.dateKey})`)}*\n` +
+      `━━━━━━━━━━━━━━━━━━━━\n` +
+      `• *Users Approved:* *${res.userCount}*\n` +
+      `• *Total Approved:* *+${res.totalApproved}* numbers\n` +
+      `• *Total Wallet Credited:* *+${formatAmount(res.totalWalletAdded)}*\n` +
+      `🕒 *Time:* _${timeInfo.fullDateTime}_`;
+    return bot
+      .editMessageText(doneMsg, {
+        chat_id: ADMIN_ID,
+        message_id: query.message.message_id,
+        parse_mode: "Markdown",
+      })
+      .catch(() => sendInstant(ADMIN_ID, doneMsg, kb));
+  } else if (data.startsWith("batch_date_freeze_")) {
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
+    const targetDateKey = data.replace(/^batch_date_freeze_/, "");
+    const res = await manuallyFreezeDatePending(targetDateKey);
+    if (!res.ok) {
+      return sendInstant(ADMIN_ID, `⚠️ ${res.message}`, kb);
+    }
+    const timeInfo = getDhakaTimeInfo();
+    const doneMsg =
+      `🧊 *${toStylishTitle(`Date Frozen (${res.dateKey})`)}*\n` +
+      `━━━━━━━━━━━━━━━━━━━━\n` +
+      `• *Users Notified:* *${res.userCount}*\n` +
+      `• *Total Frozen:* *${res.totalFrozen}* numbers\n` +
+      `🕒 *Time:* _${timeInfo.fullDateTime}_`;
+    return bot
+      .editMessageText(doneMsg, {
+        chat_id: ADMIN_ID,
+        message_id: query.message.message_id,
+        parse_mode: "Markdown",
+      })
+      .catch(() => sendInstant(ADMIN_ID, doneMsg, kb));
   } else if (data === "batch_ok_all_remaining") {
     if (Number(clickerId) !== Number(ADMIN_ID)) return;
 
@@ -4401,7 +4757,7 @@ bot.on("callback_query", async (query) => {
     return;
   } else if (data === "rep_all_pending") {
     if (Number(clickerId) !== Number(ADMIN_ID)) return;
-    return sendPendingNumbersList(ADMIN_ID, null);
+    return sendPendingNumbersList(ADMIN_ID, null, null);
   } else if (data.startsWith("rep_")) {
     const timeInfo = getDhakaTimeInfo();
     const currentMonthKey = timeInfo.reportMonth;
@@ -4801,7 +5157,7 @@ bot.on("message", async (msg) => {
     currentState.step === "ADMIN_AWAITING_PENDING_SEARCH"
   ) {
     await upsertUserState(ADMIN_ID, { step: "VERIFIED" });
-    return sendPendingNumbersList(ADMIN_ID, text.trim());
+    return sendPendingNumbersList(ADMIN_ID, text.trim(), null);
   }
 
   if (
