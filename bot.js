@@ -2022,43 +2022,7 @@ async function sendPendingNumbersList(adminChatId, searchQuery = null) {
   }
 }
 
-async function sendNotWithdrawnNumbersList(adminChatId) {
-  const [reportsRes, countries, fallbackRate] = await Promise.all([
-    supabase
-      .from("user_reports")
-      .select(
-        "id, chat_id, full_name, report_number, digit_code, rate_earned, country_id, country_name, report_date, withdrawal_id",
-      )
-      .eq("status", "DIGIT_SUCCESS")
-      .is("withdrawal_id", null)
-      .order("id", { ascending: false })
-      .limit(400),
-    getAllCountries(false),
-    getUserWorkRate(),
-  ]);
-
-  if (reportsRes.error) {
-    return sendInstant(
-      adminChatId,
-      "❌ Not Withdrawn নম্বর তালিকা লোড করা যায়নি।",
-      getKeyboardForChat(adminChatId),
-    );
-  }
-
-  const rows = (reportsRes.data || []).filter(
-    (r) => Number(r.chat_id) !== Number(ADMIN_ID),
-  );
-
-  if (rows.length === 0) {
-    return sendInstant(
-      adminChatId,
-      `🔢 *${toStylishTitle("Not Withdrawn Numbers")}*\n` +
-        `━━━━━━━━━━━━━━━━━━━━\n` +
-        `_বর্তমানে এমন কোনো ইউজার বা নম্বর নেই যার উইথড্র বাকি আছে।_`,
-      getKeyboardForChat(adminChatId),
-    );
-  }
-
+function buildNotWithdrawnReportPayload(rows, countries, fallbackRate) {
   const getRowRate = (r) => {
     if (Number(r.rate_earned) > 0) return Number(r.rate_earned);
     let matchedCountry = null;
@@ -2107,13 +2071,88 @@ async function sendNotWithdrawnNumbersList(adminChatId) {
     (a, b) => b.items.length - a.items.length,
   );
 
+  const timeInfo = getDhakaTimeInfo();
+  let txtContent =
+    `NOT WITHDRAWN NUMBERS REPORT\n` +
+    `Generated (Asia/Dhaka): ${timeInfo.fullDateTime}\n` +
+    `Users: ${sortedUsers.length} | Total Numbers: ${rows.length} | Total Amount: ${formatAmount(grandTotalAmount)}\n` +
+    `==================================================\n\n`;
+
+  let idx = 0;
+  for (const grp of sortedUsers) {
+    txtContent += `User: ${grp.name} (ID: ${grp.uid}) | Nos: ${grp.items.length} | Total: ${formatAmount(grp.userTotalAmount)}\n`;
+    for (const item of grp.items) {
+      idx += 1;
+      txtContent += `  ${idx}. ${item.report_number || "N/A"} | Digit: ${item.digit_code || "-"} | Rate: ${formatAmount(item._rate)} | Date: ${item.report_date || "-"}\n`;
+    }
+    txtContent += `\n`;
+  }
+
+  return {
+    sortedUsers,
+    grandTotalAmount,
+    txtContent: txtContent.trim(),
+    fileName: `not_withdrawn_numbers_${timeInfo.reportDate}.txt`,
+  };
+}
+
+async function sendNotWithdrawnNumbersList(adminChatId) {
+  const [reportsRes, countries, fallbackRate] = await Promise.all([
+    supabase
+      .from("user_reports")
+      .select(
+        "id, chat_id, full_name, report_number, digit_code, rate_earned, country_id, country_name, report_date, withdrawal_id",
+      )
+      .eq("status", "DIGIT_SUCCESS")
+      .is("withdrawal_id", null)
+      .order("id", { ascending: false })
+      .limit(400),
+    getAllCountries(false),
+    getUserWorkRate(),
+  ]);
+
+  if (reportsRes.error) {
+    return sendInstant(
+      adminChatId,
+      "❌ Not Withdrawn নম্বর তালিকা লোড করা যায়নি।",
+      getKeyboardForChat(adminChatId),
+    );
+  }
+
+  const rows = (reportsRes.data || []).filter(
+    (r) => Number(r.chat_id) !== Number(ADMIN_ID),
+  );
+
+  if (rows.length === 0) {
+    return sendInstant(
+      adminChatId,
+      `🔢 *${toStylishTitle("Not Withdrawn Numbers")}*\n` +
+        `━━━━━━━━━━━━━━━━━━━━\n` +
+        `_বর্তমানে এমন কোনো ইউজার বা নম্বর নেই যার উইথড্র বাকি আছে।_`,
+      getKeyboardForChat(adminChatId),
+    );
+  }
+
+  const { sortedUsers, grandTotalAmount } = buildNotWithdrawnReportPayload(
+    rows,
+    countries,
+    fallbackRate,
+  );
+
   let outText =
     `🔢 *${toStylishTitle("Not Withdrawn Numbers")}*\n` +
     `━━━━━━━━━━━━━━━━━━━━\n` +
     `• *Users:* *${sortedUsers.length}*  ·  *Total Nos:* *${rows.length}*\n` +
     `• *Total Unwithdrawn Amount:* *${formatAmount(grandTotalAmount)}*\n`;
 
-  const actionRows = [];
+  const actionRows = [
+    [
+      {
+        text: `📥 Download Not Withdrawn (${rows.length} nos)`,
+        callback_data: "adm_dl_not_withdrawn",
+      },
+    ],
+  ];
   let globalIdx = 0;
 
   for (const grp of sortedUsers) {
@@ -2140,23 +2179,74 @@ async function sendNotWithdrawnNumbersList(adminChatId) {
   }
 
   if (outText.length > 3800) {
-    outText = `${outText.slice(0, 3750).trim()}\n\n_...তালিকা দীর্ঘ হওয়ায় প্রথম অংশ প্রদর্শিত হয়েছে।_`;
+    outText = `${outText.slice(0, 3750).trim()}\n\n_...তালিকা দীর্ঘ হওয়ায় প্রথম অংশ প্রদর্শিত হয়েছে। সম্পূর্ণ লিস্ট পেতে উপরের Download বাটনে চাপুন।_`;
   }
 
-  const replyMarkup =
-    actionRows.length > 0 && actionRows.length <= 35
-      ? { inline_keyboard: actionRows }
-      : getKeyboardForChat(adminChatId);
+  const replyMarkup = { inline_keyboard: actionRows.slice(0, 45) };
 
   try {
     return await sendInstant(adminChatId, outText.trim(), {
-      reply_markup: replyMarkup.inline_keyboard ? replyMarkup : undefined,
+      reply_markup: replyMarkup,
     });
   } catch (_) {
     return bot.sendMessage(adminChatId, outText.replace(/[*_`]/g, "").trim(), {
-      reply_markup: replyMarkup.inline_keyboard ? replyMarkup : undefined,
+      reply_markup: replyMarkup,
     });
   }
+}
+
+async function sendNotWithdrawnNumbersFile(adminChatId) {
+  const [reportsRes, countries, fallbackRate] = await Promise.all([
+    supabase
+      .from("user_reports")
+      .select(
+        "id, chat_id, full_name, report_number, digit_code, rate_earned, country_id, country_name, report_date, withdrawal_id",
+      )
+      .eq("status", "DIGIT_SUCCESS")
+      .is("withdrawal_id", null)
+      .order("id", { ascending: false })
+      .limit(1000),
+    getAllCountries(false),
+    getUserWorkRate(),
+  ]);
+
+  if (reportsRes.error) {
+    return sendInstant(
+      adminChatId,
+      "❌ Not Withdrawn ফাইল তৈরি করা যায়নি।",
+      getKeyboardForChat(adminChatId),
+    );
+  }
+
+  const rows = (reportsRes.data || []).filter(
+    (r) => Number(r.chat_id) !== Number(ADMIN_ID),
+  );
+
+  if (rows.length === 0) {
+    return sendInstant(
+      adminChatId,
+      "ℹ️ ডাউনলোড করার মতো কোনো Not Withdrawn নম্বর নেই।",
+      getKeyboardForChat(adminChatId),
+    );
+  }
+
+  const { sortedUsers, grandTotalAmount, txtContent, fileName } =
+    buildNotWithdrawnReportPayload(rows, countries, fallbackRate);
+
+  return bot.sendDocument(
+    adminChatId,
+    Buffer.from(txtContent, "utf8"),
+    {
+      caption:
+        `📥 *${toStylishTitle("Not Withdrawn Numbers File")}*\n` +
+        `• *Users:* *${sortedUsers.length}* · *Nos:* *${rows.length}* · *Amount:* *${formatAmount(grandTotalAmount)}*`,
+      parse_mode: "Markdown",
+    },
+    {
+      filename: fileName,
+      contentType: "text/plain",
+    },
+  );
 }
 
 async function sendFreezeConfirmationPrompt(
@@ -3860,6 +3950,9 @@ bot.on("callback_query", async (query) => {
   } else if (data === "adm_not_withdrawn") {
     if (Number(clickerId) !== Number(ADMIN_ID)) return;
     return sendNotWithdrawnNumbersList(ADMIN_ID);
+  } else if (data === "adm_dl_not_withdrawn") {
+    if (Number(clickerId) !== Number(ADMIN_ID)) return;
+    return sendNotWithdrawnNumbersFile(ADMIN_ID);
   } else if (data === "adm_user_info") {
     if (Number(clickerId) !== Number(ADMIN_ID)) return;
     return promptUserInfoLookup(ADMIN_ID);
