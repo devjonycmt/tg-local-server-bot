@@ -1080,13 +1080,11 @@ async function processMatured26hReports() {
 async function getPending26hInfo(chatId) {
   const { data, error } = await supabase
     .from("user_reports")
-    .select(
-      "status, hold_expires_at, review_expires_at, digit_verified_at, created_at",
-    )
-    .eq("chat_id", Number(chatId))
-    .in("status", ["PENDING_26H", "PENDING", "DIGIT_RECEIVED"]);
+    .select("hold_expires_at, review_expires_at, digit_verified_at, created_at")
+    .eq("chat_id", chatId)
+    .eq("status", "PENDING_26H");
 
-  if (error || !data || data.length === 0) {
+  if (error || !data) {
     return { count: 0, maxRemainingMs: 0, remainingText: "0h 0m" };
   }
 
@@ -3120,12 +3118,7 @@ async function sendUserInfoCard(
     getHoldHours(),
     getPending26hInfo(parsedId),
     getUserWalletSummary(parsedId),
-    supabase
-      .from("user_reports")
-      .select(
-        "id, status, hold_expires_at, review_expires_at, digit_verified_at, created_at",
-      )
-      .eq("chat_id", parsedId),
+    supabase.from("user_reports").select("id, status").eq("chat_id", parsedId),
     supabase
       .from("withdrawals")
       .select("id, username, amount, status")
@@ -3147,25 +3140,6 @@ async function sendUserInfoCard(
   const totalRejectedReports = userReports.filter(
     (r) => r.status === "NUMBER_REJECTED" || r.status === "DIGIT_REJECTED",
   ).length;
-
-  const pendingStatuses = new Set(["PENDING_26H", "PENDING", "DIGIT_RECEIVED"]);
-  const pendingRowsFromAll = userReports.filter((r) =>
-    pendingStatuses.has(r.status),
-  );
-  const nowMs = Date.now();
-  let computedMaxRemMs = pending26h.maxRemainingMs;
-  for (const r of pendingRowsFromAll) {
-    const rem = Math.max(0, getHoldExpiryMs(r, holdHours) - nowMs);
-    if (rem > computedMaxRemMs) computedMaxRemMs = rem;
-  }
-  const effectivePendingCount = Math.max(
-    pending26h.count,
-    pendingRowsFromAll.length,
-  );
-  const effectiveRemainingText =
-    effectivePendingCount > 0
-      ? formatRemainingDuration(computedMaxRemMs)
-      : "0h 0m";
 
   const totalWithdrawCount = userWithdraws.length;
   const totalPaidAmount = userWithdraws
@@ -3199,7 +3173,7 @@ async function sendUserInfoCard(
     `• *Status:* *${statusText}*\n\n` +
     `📈 *${toStylishTitle("Counts & Balance")}*\n` +
     `• *Active Success:* *${cycleSuccess}*\n` +
-    `• *${formatNumberValue(holdHours)}h Pending:* *${effectivePendingCount}* (*${effectiveRemainingText}*)\n` +
+    `• *${formatNumberValue(holdHours)}h Pending:* *${pending26h.count}* (*${pending26h.remainingText}*)\n` +
     `• *Frozen:* *${totalFrozenReports}*\n` +
     `• *Available Count:* *${availCount}*\n` +
     `• *Balance:* *${formatAmount(balance)}*\n\n` +
